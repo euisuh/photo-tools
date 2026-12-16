@@ -1,0 +1,104 @@
+# photo-tools
+
+Command-line tools I use to keep a personal photo library on three external drives in sync and roughly organized. Python standard library only; `exiftool` is needed for EXIF reading.
+
+It is built around my own library, so read the [Status](#status-and-known-issues) section before you try it on yours.
+
+## What it does
+
+- **Ingest** copies new photos and videos from a card or folder into the library, skipping anything already there (matched by SHA-256, re-checked on disk at copy time).
+- **Union sync** makes every plugged-in drive hold every file that any of them holds. Files are identified by hash, so a rename or a move on one drive is replayed on the others instead of being copied twice.
+- **Auto-grouping** turns unsorted "Dump" folders into event folders using time gaps and GPS distance.
+- **Tagging and inventory** index EXIF into a SQLite database and propose tags (country, place, kind of file, device) from GPS, folder names and neighbouring photos.
+- **Quarantine instead of delete.** Removing duplicates, replacing a file after an edit, and fixing EXIF orientation all move the old file into `_index/quarantine/` and record the change in a ledger that other drives replay.
+
+## The technique
+
+1. Treat a path as a placement, not an identity. The identity of a file is its SHA-256.
+2. Every drive carries its own `_index/` folder: a `VOLUME_ID` file, a hash cache, and a CSV ledger of moves, deletes and replacements. Any machine can pick up where the last one stopped, because the state lives on the drives.
+3. New photos land in `YYYY/YYYY-Qn Dump/` under their original names. Nothing is sorted at ingest time.
+4. Later, `regroup` clusters the dump files into events: a new cluster starts after a gap of more than 12 hours or a GPS jump of more than 50 km, and a cluster is capped at 7 days. Clusters with at least 8 files become folders named `YYYY-MM-DD [place ]그룹 xxxx` (the Korean word means "group"; it marks an auto-made folder that you can rename). Smaller clusters stay in the dump. Details in [docs/GROUPING.md](docs/GROUPING.md).
+5. Folders you name yourself (`YYYY-MM-DD title`) are never regrouped.
+6. Every write command prints a plan first and only acts with `--apply`.
+
+## Install
+
+```sh
+git clone https://github.com/euisuh/photo-tools.git
+cd photo-tools
+python3 -m unittest discover        # 141 tests, temp dirs only
+```
+
+Requirements: Python 3.11 or newer (tested here on 3.14 on macOS), and `exiftool` on the PATH for EXIF reading and orientation edits. No pip packages. Optionally a GeoNames `cities15000.txt` for GPS-to-place lookup; nothing downloads it for you (set the path in `config.toml`).
+
+## Quickstart: a dry run on throwaway folders
+
+This builds two fake drives and a fake memory card in a temp directory, so no real photo is involved. A drive is any folder `98_photo` with an `_index/VOLUME_ID` file inside.
+
+```sh
+D=$(cd "$(mktemp -d)" && pwd -P)   # real path: the tools refuse symlinked roots, and /var is one on macOS
+mkdir -p "$D"/vols/A/98_photo/_index "$D"/vols/B/98_photo/_index "$D"/card "$D"/home
+printf 'name=master\nuuid=11111111-1111-1111-1111-111111111111\n' > "$D"/vols/A/98_photo/_index/VOLUME_ID
+printf 'name=t7\nuuid=22222222-2222-2222-2222-222222222222\n'     > "$D"/vols/B/98_photo/_index/VOLUME_ID
+printf one > "$D"/card/a.jpg; printf two > "$D"/card/b.jpg
+
+# config: point the index database outside the drives
+sed "s#~/Documents/photo-tools/index#$D/home#" config.toml > "$D"/config.toml
+export PHOTO_TOOLS_VOLUMES_DIR="$D"/vols
+
+# 1. dry run: lists what would be copied, writes nothing
+python3 -m phototools.ingest --config "$D"/config.toml --root master --no-exif "$D"/card
+# 2. copy for real into the master
+python3 -m phototools.ingest --config "$D"/config.toml --root master --no-exif --apply "$D"/card
+# 3. union sync dry run: reports that drive t7 is missing both files
+python3 -m phototools.sync --config "$D"/config.toml --union
+# 4. add --apply to copy them
+python3 -m phototools.sync --config "$D"/config.toml --union --apply
+```
+
+`--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
+
+With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset: volumes are found under `/Volumes`. The three drive names the tools know are `master`, `t7` and `euisuh` (see Known issues). The full command list and the step-by-step procedures are in [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md).
+
+## Safety
+
+Checked against the code and tests:
+
+- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report.
+- Library media is never overwritten. Copies reserve the destination exclusively; if a different file already sits at the path, the incoming copy gets a distinct name (`name__from-<drive>-<sha8>.ext`) and both are kept. Moves refuse to replace an existing path.
+- Library media is never unlinked. The `os.unlink` calls that remain are: the old name after a verified move (the new name was re-hashed first), and ingest `--delete-source`, which removes a card file only after its copy, or an identical library file, was re-hashed. Deleting and replacing go to `_index/quarantine/`.
+- A file deleted by hand on one drive comes back on the next union sync. Deleting on purpose goes through `ledger-delete`, which needs a plan file and a keeper copy.
+- Files are moved, though: `regroup` renames folders on the master, and `ledger-delete`, `ledger-replace` and `orient-apply` relocate the old file into quarantine. Each is logged and has an undo (`regroup undo`, `ledger-restore`, `orient-apply --undo`).
+- `*.sparsebundle`, `*.h265`, `._*`, `.DS_Store` and `_index` are skipped.
+- The test suite works on temp directories only and does not scan `/Volumes`.
+
+None of this replaces a backup that these tools do not touch.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `phototools/` | The package: `ingest`, `sync`, `union`, `regroup`, `ledger`, `orient_fix`, `verify`, plus the tagging and inventory modules (`exif`, `rules`, `geo`, `db`, `group`, `hashing`, `cli`) |
+| `scripts/` | Shell wrappers (`ingest.sh`, `sync.sh`, `regroup.sh`, `verify_monthly.sh`, `enrich_yearly.sh`) |
+| `scheduling/` | Example launchd plists, not installed by anything |
+| `config.toml`, `places.csv` | Thresholds and the folder-name-to-place table |
+| `fixtures/`, `tests/` | Small synthetic test data and the unit tests |
+| `docs/` | [LAYOUT.md](docs/LAYOUT.md), [GROUPING.md](docs/GROUPING.md), [REFERENCE.md](docs/REFERENCE.md) (tagging commands) |
+| `spec.md` | Original behaviour and schema spec for the tagging phase |
+| `AGENT_QUICKSTART.md` | Operating procedures, written for an AI agent running the commands |
+
+## Status and known issues
+
+This is a personal tool that works on my library. It is not packaged, versioned or tested on other setups.
+
+- Built for three named drives: `master` (APFS, the index authority), `t7` and `euisuh` (exFAT). Those names are fixed in the code, `euisuh` being my username. More or differently named drives need code changes.
+- Tested only on macOS. The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
+- The place table `places.csv`, the group folder suffix `그룹`, the `KakaoTalk` filename handling and the orientation review page are Korean-oriented. The thresholds in `config.toml` are tuned to my photo habits.
+- `phototools/orient.py`, `orient_apply.py` and `scene.py` are earlier experiments with hard-coded volume paths at the top of each file. Use `orient-review` and `orient-apply` instead. `scene.py` (CLIP tags) needs extra packages that are not listed anywhere.
+- The paths in `config.toml` assume `~/Documents/photo-tools`. Change `[paths]` if you put it elsewhere.
+- The tests ran green on 2026-12-16 (141 tests, Python 3.14.7, macOS). They emit some unclosed-SQLite-connection warnings that I have not cleaned up.
+- No lint or type checking is configured.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

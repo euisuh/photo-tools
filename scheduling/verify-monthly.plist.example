@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.example.phototools.verify-monthly</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>/ABSOLUTE/PATH/photo-tools/scripts/verify_monthly.sh</string>
+		<string>--config</string>
+		<string>/ABSOLUTE/PATH/photo-tools/config.toml</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/ABSOLUTE/PATH/photo-tools/verify-monthly.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/ABSOLUTE/PATH/photo-tools/verify-monthly.log</string>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Day</key>
+		<integer>1</integer>
+		<key>Hour</key>
+		<integer>10</integer>
+		<key>Minute</key>
+		<integer>0</integer>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>/ABSOLUTE/PATH/photo-tools</string>
+</dict>
+</plist>

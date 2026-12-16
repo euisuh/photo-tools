@@ -1,0 +1,167 @@
+"""Configuration, normalized keys and shared filesystem boundaries."""
+
+import os
+from pathlib import Path
+import re
+import threading
+import time
+import tomllib
+import unicodedata
+
+PHOTO_EXTS = {"jpg", "jpeg", "heic", "heif", "png", "gif", "tif", "tiff", "webp", "bmp"}
+VIDEO_EXTS = {"mov", "mp4", "m4v", "avi", "mts", "m2ts", "3gp"}
+RAW_EXTS = {"arw", "dng", "cr2", "cr3", "nef", "nrw", "orf", "raf", "rw2", "pef"}
+EXTS = PHOTO_EXTS | VIDEO_EXTS | RAW_EXTS
+
+
+def nfc(value):
+    return unicodedata.normalize("NFC", str(value))
+
+
+def slug(value):
+    value = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+
+def guarded(fn, timeout, what):
+    """Run fn(tick) in a daemon thread; give up when it stops calling tick for `timeout` s.
+    A volume blocked in a kernel read cannot be interrupted, only abandoned."""
+    beat, box = [time.monotonic()], {}
+
+    def tick():
+        beat[0] = time.monotonic()
+
+    def run():
+        try:
+            box["value"] = fn(tick)
+        except BaseException as error:  # handed to the caller below
+            box["error"] = error
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        worker.join(0.2)
+        if worker.is_alive() and time.monotonic() - beat[0] > timeout:
+            raise TimeoutError(f"{what}: no response for {timeout:g}s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+class NotConnected(ValueError, KeyError):
+    def __str__(self):
+        return self.args[0]
+
+
+class Roots(dict):
+    """Logical volume name -> mounted root. A missing name is a clear error, not a bare KeyError."""
+    def __missing__(self, name):
+        raise NotConnected(f"volume {name!r} is not connected (no mounted 98_photo/_index/VOLUME_ID with name={name})")
+
+
+def volume_id(root):
+    ident = Path(root) / "_index" / "VOLUME_ID"
+    if not ident.is_file():
+        raise ValueError(f"{ident} is missing; every photo volume needs one (name=, uuid=)")
+    fields = {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in
+                                                 ident.read_text(encoding="utf-8").splitlines() if "=" in line)}
+    if not fields.get("name") or not fields.get("uuid"):
+        raise ValueError(f"{ident} is unparseable: needs name= and uuid= lines")
+    return fields
+
+
+def discover(volumes_dir, photo_dir, hints, timeout=20):
+    """Find photo volumes by their _index/VOLUME_ID, never by mount name. Candidates are
+    <volumes_dir>/*/<photo_dir> plus the configured [roots] hints. Refuses duplicate names or
+    uuids, a candidate without a valid VOLUME_ID, and a hint whose VOLUME_ID names another volume.
+    A candidate that does not answer within `timeout` s is skipped with a message."""
+    candidates = []  # (path, hint key or None)
+    base = Path(volumes_dir)
+    if base.is_dir():
+        candidates += [(m / photo_dir, None) for m in sorted(base.iterdir())]
+    candidates += [(Path(v).expanduser(), k) for k, v in hints.items() if v]
+    found = {}  # resolved root -> VOLUME_ID fields
+    for path, key in candidates:
+        try:
+            ident = guarded(lambda tick, p=path: volume_id(p) if p.is_dir() else None, timeout, str(path))
+        except TimeoutError as error:
+            print(f"skip {path}: {error}")
+            continue
+        if ident is None:
+            continue  # unplugged hint, or a drive without a photo folder
+        if key and ident["name"] != key:
+            raise ValueError(f"[roots] {key} = {path} but its VOLUME_ID says name={ident['name']}")
+        found[path.resolve()] = ident
+    roots, ids = Roots(), {}
+    for root, ident in found.items():
+        name = ident["name"]
+        if name in roots:
+            raise ValueError(f"two mounted volumes claim name={name}: {roots[name]} and {root}")
+        twin = next((n for n, i in ids.items() if i["uuid"] == ident["uuid"]), None)
+        if twin:
+            raise ValueError(f"two mounted volumes share uuid={ident['uuid']}: {roots[twin]} and {root}")
+        roots[name], ids[name] = root, ident
+    return roots, ids
+
+
+def load(path="config.toml"):
+    """Config with volumes discovered by VOLUME_ID. [roots] entries are optional hints.
+    [discovery] volumes_dir (default $PHOTO_TOOLS_VOLUMES_DIR or /Volumes), photo_dir, timeout."""
+    path = Path(path).expanduser().resolve()
+    with path.open("rb") as stream:
+        cfg = tomllib.load(stream)
+    for key, value in cfg["paths"].items():
+        p = Path(value).expanduser()
+        cfg["paths"][key] = p if p.is_absolute() else path.parent / p
+    d = cfg.get("discovery", {})
+    cfg["root_hints"] = dict(cfg.get("roots", {}))
+    cfg["roots"], cfg["volume_ids"] = discover(
+        d.get("volumes_dir") or os.environ.get("PHOTO_TOOLS_VOLUMES_DIR", "/Volumes"),
+        d.get("photo_dir", "98_photo"), cfg["root_hints"], d.get("timeout", 20))
+    return cfg
+
+
+def safe_output(path, roots=()):
+    """Allow local artifacts; inside photo roots only _index is writable."""
+    path = Path(path).expanduser().resolve()
+    if any(p.lower().endswith(".sparsebundle") for p in path.parts) or path.suffix.lower() == ".h265":
+        raise ValueError("Protected output path")
+    for root in roots:
+        root = Path(root).resolve()
+        if path.is_relative_to(root) and not path.is_relative_to(root / "_index"):
+            raise ValueError("Photo-root writes must stay in _index")
+    return path
+
+
+def media_files(root):
+    root = Path(root).resolve()
+    for directory, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != "_index" and not d.lower().endswith(".sparsebundle")
+                         and not (Path(directory) / d).is_symlink())
+        for name in sorted(names):
+            path = Path(directory) / name
+            if not path.is_symlink() and path.suffix.lower()[1:] in EXTS:
+                yield path
+
+
+def source_path(root, rel):
+    """Resolve NFC keys to actual (possibly NFD) paths without escaping root."""
+    root = Path(root).resolve()
+    key = Path(rel)
+    if key.is_absolute() or ".." in key.parts:
+        raise ValueError("Unsafe relative path")
+    current = root
+    for part in key.parts:
+        matches = [p for p in current.iterdir() if nfc(p.name) == nfc(part)]
+        if len(matches) != 1:
+            raise OSError(f"Missing or ambiguous path: {rel}")
+        current = matches[0]
+        if current.is_symlink() or current.name.lower().endswith(".sparsebundle"):
+            raise ValueError("Protected source path")
+    if not current.resolve().is_relative_to(root) or current.suffix.lower()[1:] not in EXTS:
+        raise ValueError("Not an allowed media path")
+    return current
+
+
+def same_mtime(first, second):
+    return abs(first - second) <= 2

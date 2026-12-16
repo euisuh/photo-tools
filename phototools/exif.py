@@ -1,0 +1,83 @@
+"""Resumable EXIF extraction. exiftool is invoked read-only, without a shell."""
+
+import json
+import re
+from pathlib import Path
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from .config import EXTS, media_files, nfc, safe_output
+
+
+def timestamp(value):
+    if not value:
+        return None
+    value = str(value)
+    if len(value) >= 10 and value[4] == ":":
+        value = value[:10].replace(":", "-") + value[10:]
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:  # e.g. "0000:00:00 00:00:00"; treat as no date
+        return None
+
+
+def normalize(raw, root):
+    source = Path(raw["SourceFile"])
+    root = Path(root).resolve()
+    source = source if source.is_absolute() else root / source
+    rel = source.resolve().relative_to(root)
+    date = raw.get("SubSecDateTimeOriginal") or raw.get("DateTimeOriginal") or raw.get("CreateDate")
+    taken = timestamp(date)
+    if taken and taken.tzinfo is None and raw.get("OffsetTimeOriginal"):
+        taken = timestamp(str(date) + raw["OffsetTimeOriginal"])
+    # filename prefix YYYYMMDD_HHMMSS__ is the curated date; a wrong camera clock was corrected there (file moved), so trust it over EXIF when they differ by >1 day
+    m = re.match(r"(\d{8})_(\d{6})__", source.name)
+    if m and taken and abs((taken.replace(tzinfo=None) - datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")).total_seconds()) > 86400 * 1.5:
+        taken = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+    # shortcut: naive EXIF dates have unknown timezone; no UTC inference until supplied.
+    utc = taken.astimezone(timezone.utc).isoformat() if taken and taken.tzinfo else None
+    return {"rel": nfc(rel.as_posix()), "taken_utc": utc,
+            "tz": str(taken.utcoffset()) if taken and taken.tzinfo else None,
+            "lat": raw.get("GPSLatitude"), "lon": raw.get("GPSLongitude"),
+            "model": raw.get("Model"), "w": raw.get("ImageWidth"), "h": raw.get("ImageHeight")}
+
+
+def dump(root, out_jsonl, batch=500):
+    if batch < 1:
+        raise ValueError("batch must be positive")
+    root = Path(root).resolve()
+    out = safe_output(out_jsonl, [root])
+    done = set()
+    if out.exists():
+        with out.open(encoding="utf-8") as stream:
+            for line in stream:
+                raw = json.loads(line)
+                done.add(normalize(raw, root)["rel"])
+    pending = [p for p in media_files(root) if nfc(p.relative_to(root).as_posix()) not in done]
+    if not pending:
+        return 0
+    out.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for offset in range(0, len(pending), batch):
+        paths = pending[offset:offset + batch]
+        if any("\n" in str(p) or "\r" in str(p) for p in paths):
+            raise ValueError("Exiftool arg-files cannot represent newline filenames")
+        with tempfile.TemporaryDirectory() as directory:
+            args = Path(directory) / "files.args"
+            args.write_text("\n".join(str(p) for p in paths) + "\n", encoding="utf-8")
+            command = ["exiftool", "-fast2", "-n", "-json", "-r", "-charset", "filename=UTF8"]
+            for ext in sorted(EXTS):
+                command.extend(["-ext", ext])
+            result = subprocess.run(command + ["-@", str(args)], check=False, capture_output=True, text=True, encoding="utf-8")
+        if getattr(result, "returncode", 0) not in (0, 1) or not result.stdout.strip():  # exit 1 = some file warnings/errors
+            raise RuntimeError(f"exiftool failed: {result.returncode} {result.stderr[:300]}")
+        records = json.loads(result.stdout)
+        allowed = {nfc(p.relative_to(root).as_posix()) for p in paths}
+        for raw in records:
+            if normalize(raw, root)["rel"] not in allowed:  # per-file Error records are kept, not fatal
+                raise ValueError("Unexpected or failed EXIF record")
+        with out.open("a", encoding="utf-8") as stream:
+            for raw in records:
+                stream.write(json.dumps(raw, ensure_ascii=False) + "\n")
+                count += 1
+    return count

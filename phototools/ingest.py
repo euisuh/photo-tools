@@ -1,0 +1,230 @@
+"""Copy new media into dated Dump folders under their original names; skip proven duplicates.
+
+A source file is a duplicate only when a library file with the same SHA-256 re-hashes equal on
+disk right now; a stale photos.db row on a MOUNTED volume (file gone or changed) means the source is
+copied again (RECOPY). A row on a volume that is not plugged in is "known but unverifiable": the
+source is skipped and marked UNVERIFIED (never copied, never deleted). `--delete-source` (with --apply) removes only sources proven safe: copied and the copy
+re-hashed equal, or skipped against a library file re-hashed equal now.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+from . import config, db, exif
+from .sync import check_root, copy_new, digest, inventory, protected, target_path
+
+
+def create_date(path):
+    result = subprocess.run(["exiftool", "-json", "-CreateDate", str(path)],
+                            capture_output=True, text=True, check=False)
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"exiftool failed: {result.stderr[:300]}")
+    records = json.loads(result.stdout) if result.stdout.strip() else []
+    date = exif.timestamp(records[0].get("CreateDate")) if records else None
+    return date.replace(tzinfo=None) if date else None
+
+
+def same_file(a, b):
+    try:
+        return Path(a).resolve() == Path(b).resolve() or os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def library_copy(con, sha, fresh, apply, source, mounted=None):
+    """(path, None, None) when a library file with this sha, other than `source` itself, re-hashes
+    equal on disk now. Else (None, reason, unverified): `reason` is why a row on a mounted volume
+    is stale; `unverified` names a row on a volume that is not mounted (cannot be checked now).
+    `mounted` = resolved root strings that are plugged in (None: all rows are checkable).
+    In a dry run a copy planned in this run counts as (rel, None, None)."""
+    if sha in fresh:  # copied earlier in this run
+        rel, dest = fresh[sha]
+        if not apply:
+            return f"{rel} (copied in this run)", None, None
+        return (dest, None, None) if digest(dest) == sha and not same_file(dest, source) else (None, f"{dest} changed", None)
+    reasons, unverified = [], None
+    for root, rel in con.execute("SELECT root, rel_nfc FROM file WHERE sha256=?", (sha,)).fetchall() if con else ():
+        if mounted is not None and str(Path(root).resolve()) not in mounted:
+            unverified = unverified or f"{root}/{rel}"
+            continue
+        try:
+            path = config.source_path(root, rel)
+            if same_file(path, source):
+                reasons.append(f"{root}/{rel} is the source file itself")
+            elif digest(path) == sha:
+                return path, None, None
+            else:
+                reasons.append(f"{root}/{rel} has different content now")
+        except (OSError, ValueError):
+            reasons.append(f"{root}/{rel} no longer exists")
+    return None, "; ".join(reasons) or (None if unverified else "not in library"), unverified
+
+
+def refuse_delete_source(source, cfg):
+    source = Path(source).resolve()
+    roots = [Path(r).resolve() for r in cfg["roots"].values()] + \
+        [Path(h).expanduser().resolve() for h in cfg.get("root_hints", {}).values() if h]
+    if any(source == r or source.is_relative_to(r) for r in roots):
+        raise ValueError(f"--delete-source refused: {source} is inside a photo volume")
+    if source == Path(source.anchor) or source == Path.home().resolve() or os.path.ismount(source):
+        raise ValueError(f"--delete-source refused: {source} is a filesystem, home or volume root")
+
+
+def ingest(source, root, database, apply=False, no_exif=False, delete_source=False, volumes=(), mounted=None):
+    source, root = check_root(source), check_root(root)
+    for v in (root, *volumes):  # any photo volume, not just the target: library files are never "source"
+        v, s = Path(v).expanduser().resolve(), source.resolve()
+        if s == v or s.is_relative_to(v) or v.is_relative_to(s):
+            raise ValueError(f"Ingest source {source} overlaps photo volume {v}; refusing before any copy")
+    database = config.safe_output(database, [source, root])
+    if protected(database):
+        raise ValueError("Protected DB path")
+    rcon = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) if database.exists() else None
+    known = {r[0] for r in rcon.execute("SELECT sha256 FROM file WHERE sha256 IS NOT NULL")} if rcon else set()
+    files = [p for p in inventory(source).values() if p.suffix.lower()[1:] in config.EXTS]
+    copies, skips, errors, proven, kept, planned, fresh = [], [], [], [], [], set(), {}
+    connection = db.connect(database, [source, root]) if apply else None
+    try:
+        for path in files:
+            try:
+                sha = digest(path)
+            except OSError as error:
+                errors.append(f"ERROR   {path}: unreadable ({error})")
+                continue
+            recopy = None
+            if sha in known or sha in fresh:
+                where, recopy, unverified = library_copy(rcon, sha, fresh, apply, path, mounted)
+                if where:
+                    skips.append(f"SKIP    {path} == {where}")
+                    proven.append((path, sha, where))
+                    continue
+                if unverified and not recopy:  # known only on an unplugged drive: do not copy, do not delete
+                    skips.append(f"SKIP    {path} == {unverified}  [UNVERIFIED: volume not mounted]")
+                    kept.append(f"KEPT    {path} (duplicate unverified: library copy is on a volume that is not mounted)")
+                    continue
+            stat = path.stat()
+            date = None if no_exif else create_date(path)
+            local = date or datetime.fromtimestamp(stat.st_mtime)  # camera-local wall time
+            date = date or datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+            folder = f"{date.year}/{date.year}-Q{(date.month - 1) // 3 + 1} Dump"
+            name = config.nfc(path.name)  # original name kept; collisions get _2, _3
+            rel, number, duplicate = f"{folder}/{name}", 1, None
+            while True:
+                dest = target_path(root, rel)
+                if rel not in planned and dest.exists():
+                    if dest.is_file() and not same_file(dest, path) and digest(dest) == sha:
+                        duplicate = f"{root}/{rel}"  # same name, same content: already in the library
+                        break
+                elif rel not in planned:
+                    if apply:
+                        try:
+                            copy_new(path, dest)
+                        except FileExistsError:
+                            continue  # appeared meanwhile: compare it on the next pass
+                    break
+                number += 1
+                rel = f"{folder}/{Path(name).stem}_{number}{Path(name).suffix}"
+            if duplicate:
+                skips.append(f"SKIP    {path} == {duplicate}")
+                proven.append((path, sha, dest))
+                continue
+            if apply and digest(dest) != sha:
+                raise OSError(f"Copied content changed: {rel}")
+            if connection:
+                with connection:
+                    connection.execute("INSERT INTO file(root,rel_nfc,size,mtime,sha256,taken_local) VALUES(?,?,?,?,?,?) "
+                                       "ON CONFLICT(root,rel_nfc) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, "
+                                       "sha256=excluded.sha256, taken_local=excluded.taken_local",  # corrects a stale row
+                                       (str(root), rel, stat.st_size, int(stat.st_mtime), sha, local.isoformat()))
+            verb = ("RECOPY " if recopy else "COPIED ") if apply else ("WOULD RECOPY" if recopy else "WOULD COPY ")
+            copies.append(f"{verb} {path} -> {rel}" + (f"  ({recopy})" if recopy else ""))
+            if recopy:  # the library lost or changed a file: keep the source until someone looks
+                kept.append(f"KEPT    {path} (library copy was stale: {recopy})")
+            else:
+                proven.append((path, sha, dest))
+            planned.add(rel)
+            known.add(sha)
+            fresh[sha] = (rel, dest)
+    finally:
+        if connection:
+            connection.close()
+        if rcon:
+            rcon.close()
+    word = "copied" if apply else "would copy"
+    print(f"{word}: {len(copies)}", *copies, sep="\n")
+    print(f"skipped duplicate: {len(skips)}", *skips, sep="\n")
+    for line in errors:
+        print(line)
+    deleted, left = [], len(errors)
+    if delete_source:
+        for line in kept:
+            print(line)
+        left += len(kept)
+        for path, sha, lib in proven:
+            if not apply:
+                print(f"WOULD DELETE {path}")
+                continue
+            # Re-prove right now: the specific library copy and the source both hash to sha,
+            # and they are two different files.
+            try:
+                why = ("library copy is the source itself" if same_file(lib, path)
+                       else "library copy changed or missing" if not (Path(lib).is_file() and digest(Path(lib)) == sha)
+                       else "source changed" if digest(path) != sha else None)
+            except OSError as error:
+                why = f"unreadable ({error})"
+            if why:
+                print(f"KEPT    {path} ({why})")
+                left += 1
+                continue
+            os.unlink(path)  # proven: an equal copy was re-hashed in the library just now
+            deleted.append(path)
+            print(f"DELETED {path}")
+        dirs = {d for p in deleted for d in p.parents if d != source and d.is_relative_to(source)}
+        for d in sorted(dirs, key=lambda d: len(d.parts), reverse=True):
+            try:
+                d.rmdir()  # only an empty directory; never recursive
+                print(f"REMOVED DIR {d}")
+            except OSError:
+                pass
+    print(f"{word} {len(copies)}, skipped_dupe {len(skips)}"
+          + (f", deleted {len(deleted)}" if delete_source and apply else "")
+          + (f", left behind {left} (failed checks)" if left else ""))
+    return 1 if left else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--root", default="master")
+    parser.add_argument("--config", default="config.toml")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--no-exif", action="store_true")
+    parser.add_argument("--delete-source", action="store_true",
+                        help="with --apply: delete source files proven to be in the library (re-hashed)")
+    args = parser.parse_args(argv)
+    try:
+        cfg = config.load(args.config)
+        db.require_current_roots(cfg)
+        if args.delete_source:
+            refuse_delete_source(args.source, cfg)
+        mounted = {str(Path(r).resolve()) for r in cfg["roots"].values()}
+        volumes = [*cfg["roots"].values(), *(h for h in cfg.get("root_hints", {}).values() if h)]
+        code = ingest(args.source, cfg["roots"][args.root], cfg["paths"]["index_db"], args.apply, args.no_exif,
+                      args.delete_source, volumes, mounted)
+        if args.apply:  # remember which volume each root is, so a later mount rename maps exactly
+            connection = db.connect(cfg["paths"]["index_db"], [args.source, *cfg["roots"].values()])
+            try:
+                db.remember_roots(connection, cfg["roots"], cfg["volume_ids"])
+            finally:
+                connection.close()
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as error:
+        parser.exit(1, f"ingest: {error}\n")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

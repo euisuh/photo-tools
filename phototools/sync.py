@@ -1,0 +1,154 @@
+"""One-way, copy-missing synchronization (--to), or multi-volume union (--union, see union.py).
+Existing files are never replaced."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+from . import config
+
+
+def protected(path):
+    return any(p == "_index" or p == ".DS_Store" or p.startswith("._")
+               or p.lower().endswith((".sparsebundle", ".h265")) for p in Path(path).parts)
+
+
+def check_root(root):
+    root = Path(root).absolute()
+    if protected(root) or not root.is_dir() or any(p.is_symlink() for p in (root, *root.parents)):
+        raise ValueError(f"Unavailable or protected root: {root}")
+    return root
+
+
+def inventory(root, tick=None):
+    """rel (NFC) -> Path. `tick` is called per directory so a hung volume can be detected."""
+    root = check_root(root)
+    files = {}
+    def failed(error):
+        raise error
+    for directory, dirs, names in os.walk(root, followlinks=False, onerror=failed):
+        if tick:
+            tick()
+        dirs[:] = sorted(d for d in dirs if not protected(d) and not (Path(directory) / d).is_symlink())
+        for name in sorted(names):
+            path = Path(directory) / name
+            if protected(name) or path.is_symlink() or not path.is_file():
+                continue
+            rel = config.nfc(path.relative_to(root).as_posix())
+            if rel in files:
+                raise ValueError(f"NFC path collision: {rel}")
+            files[rel] = path
+    return files
+
+
+def target_path(root, rel):
+    """Find existing NFD components; refuse symlinks and ambiguous NFC names."""
+    key = Path(rel)
+    if key.is_absolute() or ".." in key.parts or protected(key):
+        raise ValueError(f"Protected relative path: {rel}")
+    current = check_root(root)
+    for part in key.parts:
+        matches = [p for p in current.iterdir() if config.nfc(p.name) == part] if current.is_dir() else []
+        if len(matches) > 1:
+            raise ValueError(f"NFC path collision: {rel}")
+        current = matches[0] if matches else current / part
+        if current.is_symlink():
+            raise ValueError(f"Symlink target: {rel}")
+    return current
+
+
+def digest(path, tick=None):
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        before = path.stat()
+        while chunk := stream.read(8 << 20):
+            value.update(chunk)
+            if tick:
+                tick()
+        after = path.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise OSError(f"File changed while hashing: {path}")
+    return value.hexdigest()
+
+
+def copy_new(source, target, on_open=None):
+    """Create target exclusively and write through that same fd; the target is never reopened by
+    path, so nothing that appears there can be truncated. Failed copies remain for review.
+    `on_open(stat)` runs after the reservation and before any data is written."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with source.open("rb") as src, target.open("xb") as dst:
+        if on_open:
+            on_open(os.fstat(dst.fileno()))
+        shutil.copyfileobj(src, dst, 8 << 20)
+        dst.flush()
+        os.fsync(dst.fileno())
+    shutil.copystat(source, target)  # times/mode only; does not open the file
+
+
+def sync(source, target, apply=False):
+    source, target = check_root(source), check_root(target)
+    if source == target or source.is_relative_to(target) or target.is_relative_to(source):
+        raise ValueError("Sync roots must not overlap")
+    sources, targets = inventory(source), inventory(target)
+    copied = conflicts = 0
+    for rel, path in sources.items():
+        try:
+            dest = target_path(target, rel)
+            if dest.exists():
+                first, second = path.stat(), dest.stat()
+                conflict = not dest.is_file() or first.st_size != second.st_size or not config.same_mtime(first.st_mtime, second.st_mtime)
+            else:
+                conflict = any(p.exists() and not p.is_dir() for p in dest.parents)
+        except ValueError:
+            conflict = True
+        if conflict:
+            print(f"conflict: {rel}")
+            conflicts += 1
+        elif not dest.exists():
+            if apply:
+                try:
+                    copy_new(path, dest)
+                except FileExistsError:
+                    print(f"conflict: {rel}")
+                    conflicts += 1
+                    continue
+            copied += 1
+    extra = sorted(targets.keys() - sources.keys())
+    for rel in extra:
+        print(f"extra: {rel}")
+    print(f"{'copied' if apply else 'would copy'} {copied}, conflict {conflicts}, extra {len(extra)}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="config.toml")
+    parser.add_argument("--from", dest="source", default="master")
+    parser.add_argument("--to", choices=("euisuh", "t7"))
+    parser.add_argument("--union", action="store_true", help="union of all plugged volumes, any direction")
+    parser.add_argument("--volumes", help="union: comma list, default every configured volume")
+    parser.add_argument("--timeout", type=float, default=60, help="union: seconds without progress before a volume is skipped")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.union and not args.to:
+        parser.error("--to or --union is required")
+    try:
+        cfg = config.load(args.config)
+        from . import db  # moves are written into photos.db: refuse a db with stale mount paths
+        db.require_current_roots(cfg)
+        if args.union:
+            from . import union
+            out = union.union(cfg, args.volumes.split(",") if args.volumes else None, args.apply, args.timeout)
+            return 1 if out["unplaced"] else 0  # a planned file that cannot be placed is a failure
+        from . import regroup  # log master moves, replay them on the backup first
+        if args.source == "master" and (cfg["roots"]["master"] / "_index" / "state.csv").exists():
+            regroup.detect(cfg, args.apply)
+            regroup.replay(cfg, args.to, args.apply)
+        sync(cfg["roots"][args.source], cfg["roots"][args.to], args.apply)
+    except (OSError, ValueError, KeyError) as error:
+        parser.exit(1, f"sync: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

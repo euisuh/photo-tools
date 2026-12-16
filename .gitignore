@@ -1,0 +1,25 @@
+# generated data, indexes, reports, logs: never commit
+index/
+reports/
+orient/
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.jsonl
+*.log
+*.bak*
+__pycache__/
+*.pyc
+.DS_Store
+._*
+# media never belongs in this repo
+*.jpg
+*.jpeg
+*.heic
+*.png
+*.mov
+*.mp4
+*.h265
+*.sparsebundle/

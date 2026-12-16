@@ -1,0 +1,35 @@
+# Volumes are found by scanning /Volumes/*/98_photo/_index/VOLUME_ID and matched by its
+# `name=` line (master, euisuh, t7), never by mount name, so renaming a drive is fine.
+# [roots] is optional: hints only. A hint path that exists must hold a VOLUME_ID with the same
+# name (else the tools refuse). Old hints also let `phototools rehome-root` map photos.db rows
+# stored under an old mount path. Remove the whole section and everything still works.
+# [discovery]                 # optional
+# volumes_dir = "/Volumes"    # also $PHOTO_TOOLS_VOLUMES_DIR
+# photo_dir = "98_photo"
+# timeout = 20                # seconds before an unresponsive drive is skipped
+# [roots]                    # optional hints, one per volume name
+# master = "/Volumes/MyMaster/98_photo"
+# t7     = "/Volumes/MyT7/98_photo"
+
+[paths]
+index_db = "~/Documents/photo-tools/index/photos.db"
+places_csv = "places.csv"
+geonames = "data/cities15000.txt"
+
+[grouping]
+gap_hours = 12
+distance_km = 50
+min_cluster_files = 8
+max_span_days = 7
+# Pre-cutoff Dump files (no GPS, no indexed time) group by their YYYYMMDD_HHMMSS__ filename time.
+pre2010_use_filename_time = true
+pre2010_cutoff_year = 2010
+# pre2010_min_cluster_files = 8   # default: min_cluster_files
+
+[tagging]
+neighbour_hours = 3
+auto_apply_confidence = "high"
+needs_review_below = "medium"
+
+[hash]
+chunk_mb = 8
