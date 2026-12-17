@@ -1,5 +1,7 @@
 # photo-tools
 
+[![ci](https://github.com/euisuh/photo-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/photo-tools/actions/workflows/ci.yml)
+
 Command-line tools I use to keep a personal photo library on three external drives in sync and roughly organized. Python standard library only; `exiftool` is needed for EXIF reading.
 
 It is built around my own library, so read the [Status](#status-and-known-issues) section before you try it on yours.
