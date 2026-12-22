@@ -20,12 +20,15 @@ def verify(roots, sample=200, seed=None):
     mismatch = 0
     for name, files in inventories[1:]:
         details = {"missing": sorted(base.keys() - files.keys()),
-                   "extra": sorted(files.keys() - base.keys()), "differs": [], "hash-mismatch": []}
+                   "extra": sorted(files.keys() - base.keys()), "differs": [], "size-mismatch": [], "hash-mismatch": []}
         mismatch += len(details["missing"])
         for rel in sorted(base.keys() & files.keys()):
             first, second = base[rel].stat(), files[rel].stat()
             if (first.st_size, first.st_mtime // 2) != (second.st_size, second.st_mtime // 2):
                 details["differs"].append(rel)
+            if first.st_size != second.st_size:
+                details["size-mismatch"].append(rel)
+                mismatch += 1
             if rel in hashes and hashes[rel] != digest(files[rel]):
                 details["hash-mismatch"].append(rel)
                 mismatch += 1

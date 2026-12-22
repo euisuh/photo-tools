@@ -5,11 +5,10 @@ from heapq import nsmallest
 from itertools import islice
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 from .config import PHOTO_EXTS, nfc
-from .scene import feat, open_photo
+from .scene import DECODE_ERRORS, MAX_BATCH, feat, open_photo
 from .sync import check_root, inventory
 
 
@@ -20,7 +19,7 @@ def scores(root, compare, load, batch):
         for path in chunk:
             try:
                 image = load(path)
-            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            except DECODE_ERRORS as error:
                 print(f"skip {path}: {error}", file=sys.stderr)
                 continue
             photos.append((nfc(path.relative_to(root).as_posix()), image))
@@ -38,8 +37,8 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--batch", type=int, default=16)
     args = parser.parse_args(argv)
-    if not args.query.strip() or min(args.limit, args.batch) < 1:
-        parser.error("query must be nonempty and limit and batch must be positive")
+    if not args.query.strip() or args.limit < 1 or not 1 <= args.batch <= MAX_BATCH:
+        parser.error(f"query must be nonempty, limit positive and batch 1–{MAX_BATCH}")
     try:
         root = check_root(args.root)
         model_path = args.model.resolve(strict=True)

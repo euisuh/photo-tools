@@ -25,7 +25,10 @@ def connect(path, roots=()):
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     connection.executescript(SCHEMA)
-    if "taken_local" not in {r[1] for r in connection.execute("PRAGMA table_info(file)")}:
+    columns = {r[1] for r in connection.execute("PRAGMA table_info(file)")}
+    if "sha256" in columns:
+        connection.execute("CREATE INDEX IF NOT EXISTS file_sha256 ON file(sha256)")
+    if "taken_local" not in columns:
         # camera-local taken time recorded by ingest; grouping uses it when there is no filename prefix
         connection.execute("ALTER TABLE file ADD COLUMN taken_local TEXT NULL")
     return connection

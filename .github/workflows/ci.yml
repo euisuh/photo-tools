@@ -22,3 +22,5 @@ jobs:
         run: brew install exiftool
       - name: Unit tests
         run: python -m unittest discover -v
+      - name: Open preservation fixtures
+        run: python fixtures/preservation/run.py

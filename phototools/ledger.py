@@ -10,6 +10,7 @@ Plan CSVs: delete `path,keeper[,sha256][,reason]`; replace `path,old_sha256,new_
 import csv
 from pathlib import PurePosixPath
 import re
+from .metadata import writer_lock
 from .regroup import IDX, now, rd, wr
 from .sync import check_root, digest, target_path
 from .union import copy_name, fold, move_exclusive, quarantine, tombstones
@@ -35,6 +36,11 @@ def add_row(ledger, op, old, new, sha, size, cell, new_sha="", reason=""):
 
 def delete(cfg, plan, apply=False):
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master, enabled=apply):
+        return _delete(master, plan, apply)
+
+
+def _delete(master, plan, apply):
     ledger = rd(master, "ledger")
     dead = tombstones(ledger)
     rows = read_plan(plan, ("path", "keeper"))
@@ -86,6 +92,11 @@ def delete(cfg, plan, apply=False):
 
 def replace(cfg, plan, apply=False):
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master, enabled=apply):
+        return _replace(master, plan, apply)
+
+
+def _replace(master, plan, apply):
     ledger = rd(master, "ledger")
     dead = tombstones(ledger)
     todo, bad = [], 0
@@ -118,12 +129,19 @@ def replace(cfg, plan, apply=False):
 def restore(cfg, rel, sha, apply=False):
     """Undo a delete: move the quarantined file back on the master and void the tombstone."""
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master, enabled=apply):
+        return _restore(master, rel, sha, apply)
+
+
+def _restore(master, rel, sha, apply):
     ledger = rd(master, "ledger")
     row = tombstones(ledger).get((fold(rel), sha))
     if not row or row["op"] != "delete":
         raise ValueError(f"no active delete tombstone for {rel} {sha[:8]}")
     qdir = master / IDX / "quarantine"
-    found = [q for q in sorted(qdir.glob(f"{sha[:8]}_*")) if q.is_file() and digest(q) == sha] if qdir.is_dir() else []
+    if not HEX.fullmatch(sha) or (master / IDX).is_symlink() or qdir.is_symlink():
+        raise ValueError("Unsafe quarantine lookup")
+    found = [q for q in sorted(qdir.glob(f"{sha[:8]}_*")) if not q.is_symlink() and q.is_file() and digest(q) == sha] if qdir.is_dir() else []
     if not found:
         raise ValueError(f"{sha[:8]} not in the master's quarantine")
     dest = rel if not target_path(master, rel).exists() else copy_name(rel, "restore", sha)

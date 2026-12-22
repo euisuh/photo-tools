@@ -56,8 +56,8 @@ commands from this directory; no Python dependencies to install.
 
 ## Configure
 
-Edit `[roots]` for `master`, `euisuh`, and optional `t7`; empty roots are disabled.
-Root paths identify read-only source trees. `[paths]` controls the DB, seed CSV,
+Add trusted drive names and UUIDs to `[approved_volumes]` before running sync.
+`[roots]` entries are optional discovery hints for `master`, `euisuh`, and `t7`. `[paths]` controls the DB, seed CSV,
 and an already available GeoNames file. Relative artifact/data paths resolve
 against the TOML's directory; `~` expands. Default DB is
 `~/Documents/photo-tools/index/photos.db`. No command downloads GeoNames.
@@ -154,13 +154,18 @@ All dry-run by default; `--apply` writes. Never delete or overwrite, no `rsync -
 
 - `scripts/ingest.sh SRC --root master [--apply]` copies new media into `ROOT/YYYY/YYYY-Qn Dump/` under the original name, skipping hashes already indexed.
 - `scripts/sync.sh --from master --to euisuh|t7 [--apply]` copies missing files only; conflicts and extras are reported, never touched. For t7 the sparsebundle is skipped.
-- `scripts/verify_monthly.sh` compares the three drives and hash-samples files. It exits nonzero when a backup is missing any baseline file or a sampled hash differs. HTML report in `reports/`.
+- `scripts/sync.sh --union [--rehash] [--apply]` synchronizes approved drives. Union writes one plan per drive and journals file creation incrementally. `--rehash` bypasses the hash cache for filesystems with coarse timestamps.
+- `scripts/verify_monthly.sh` compares the three drives and hash-samples files. It exits nonzero on a missing baseline file, size mismatch, or sampled hash mismatch. Timestamp differences are informational. HTML report in `reports/`.
 - `scripts/enrich_yearly.sh` re-runs dump, index, tag, report. `scheduling/*.plist.example` are launchd examples, not installed.
-- Phase 3: `KMP_DUPLICATE_LIB_OK=TRUE python3 -m phototools.scene --db index/photos.db --root ROOT` writes `scene:*` tags with `src=ml`; resumable via `photos.db.scene_done`.
+- `python3 -m phototools.scene --db index/photos.db --root ROOT --model /path/to/clip-checkpoint` writes `scene:*` tags for indexed photos on that root using local model files. It checkpoints successful classifications in SQLite against the resolved root, file identity and SHA-256. Failed decodes are retried on later runs.
 - Paths: the master library is `<master>/98_photo`; `_index/` on each drive holds `VOLUME_ID`, a `photos.db` snapshot and `tags.csv`.
 
 ## Orientation fixes
-Legacy path (hard-coded volume paths at the top of both files; edit them before use, and prefer `orient-review` / `orient-apply` from the quickstart). `python3 -m phototools.orient train|scan|report` proposes EXIF-only rotations; `python3 -m phototools.orient_apply` writes them on all three drives, journal `orient/applied.csv`. `--rollback` restores the tag from the journal (no original copies kept).
+Run `python3 -m phototools orient-review` to export reviewed decisions. Use
+`python3 -m phototools orient-apply --decisions FILE` to preview them, then add
+`--apply` to quarantine originals and record the replacements. Use
+`orient-apply --undo [--apply]` to restore the originals. See the quickstart for
+the full workflow.
 
 ## Grouping and change tracking
 `scripts/regroup.sh init|detect|plan|apply|replay|status|mark-indexed|undo`; `sync.sh` runs detect + replay first. Rules: `GROUPING.md`. Procedures: `AGENT_QUICKSTART.md`.

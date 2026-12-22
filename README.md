@@ -9,7 +9,7 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 ## What it does
 
 - **Ingest** copies new photos and videos from a card or folder into the library, skipping anything already there (matched by SHA-256, re-checked on disk at copy time).
-- **Union sync** makes every plugged-in drive hold every file that any of them holds. Files are identified by hash, so a rename or a move on one drive is replayed on the others instead of being copied twice.
+- **Union sync** makes every selected, approved drive hold every file that any of them holds. Files are identified by hash, so a rename or a move on one drive is replayed on the others instead of being copied twice.
 - **Auto-grouping** turns unsorted "Dump" folders into event folders using time gaps and GPS distance.
 - **Tagging and inventory** index EXIF into a SQLite database and propose tags (country, place, kind of file, device) from GPS, folder names and neighbouring photos.
 - **Quarantine instead of delete.** Removing duplicates, replacing a file after an edit, and fixing EXIF orientation all move the old file into `_index/quarantine/` and record the change in a ledger that other drives replay.
@@ -46,6 +46,11 @@ printf one > "$D"/card/a.jpg; printf two > "$D"/card/b.jpg
 
 # config: point the index database outside the drives
 sed "s#~/Documents/photo-tools/index#$D/home#" config.toml > "$D"/config.toml
+cat >> "$D"/config.toml <<'EOF'
+[approved_volumes]
+master = "11111111-1111-1111-1111-111111111111"
+t7 = "22222222-2222-2222-2222-222222222222"
+EOF
 export PHOTO_TOOLS_VOLUMES_DIR="$D"/vols
 
 # 1. dry run: lists what would be copied, writes nothing
@@ -60,18 +65,20 @@ python3 -m phototools.sync --config "$D"/config.toml --union --apply
 
 `--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
 
-With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset: volumes are found under `/Volumes`. The three drive names the tools know are `master`, `t7` and `euisuh` (see Known issues). The full command list and the step-by-step procedures are in [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md).
+With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync refuses unapproved name and UUID pairs, including on dry runs. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
 
 ## Safety
 
 Checked against the code and tests:
 
-- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata.
+- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata. Sync, regroup, ledger, and orientation writers share a per-drive lock. Metadata updates use exclusive temporary files and refuse hard-linked destinations.
 - Library media is never overwritten. Copies reserve the destination exclusively; if a different file already sits at the path, the incoming copy gets a distinct name (`name__from-<drive>-<sha8>.ext`) and both are kept. Moves refuse to replace an existing path.
 - Library media is never unlinked. The `os.unlink` calls that remain are: the old name after a verified move (the new name was re-hashed first), and ingest `--delete-source`, which removes a card file only after its copy, or an identical library file, was re-hashed. Deleting and replacing go to `_index/quarantine/`.
 - A file deleted by hand on one drive comes back on the next union sync. Deleting on purpose goes through `ledger-delete`, which needs a plan file and a keeper copy with a different file identity.
 - Files are moved, though: `regroup` renames folders on the master, and `ledger-delete`, `ledger-replace` and `orient-apply` relocate the old file into quarantine. Each is logged and has an undo (`regroup undo`, `ledger-restore`, `orient-apply --undo`).
 - `*.sparsebundle`, `*.h265`, `._*`, `.DS_Store` and `_index` are skipped.
+- Union reuses hashes when size, inode, mtime and ctime match. Use `sync --union --rehash` on filesystems with coarse change timestamps to hash every file.
+- Verification fails on missing baseline files, size mismatches, or sampled hash mismatches. Timestamp differences appear in the report.
 - The test suite works on temp directories only and does not scan `/Volumes`.
 
 None of this replaces a backup that these tools do not touch.
@@ -90,6 +97,12 @@ Search loads the model from disk and prints ranked JSON lines with relative
 paths and cosine similarity scores. It scans photos for each query and does
 not write a photo index. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
 for model and format details.
+
+## Preservation fixtures
+
+Run `python3 fixtures/preservation/run.py` for six synthetic archive cases.
+Other backup projects can run the same checks through a command adapter.
+See the [fixture format and adapter contract](fixtures/preservation/README.md).
 
 ## Repository layout
 
@@ -111,7 +124,7 @@ This is a personal tool that works on my library. It is not packaged, versioned 
 - Built for three named drives: `master` (APFS, the index authority), `t7` and `euisuh` (exFAT). Those names are fixed in the code, `euisuh` being my username. More or differently named drives need code changes.
 - Tested only on macOS. The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
 - The place table `places.csv`, the group folder suffix `그룹`, the `KakaoTalk` filename handling and the orientation review page are Korean-oriented. The thresholds in `config.toml` are tuned to my photo habits.
-- `phototools/orient.py` and `orient_apply.py` are earlier experiments with hard-coded volume paths. Use `orient-review` and `orient-apply` for orientation edits.
+- Use `python3 -m phototools orient-review` and `python3 -m phototools orient-apply` for orientation edits.
 - The paths in `config.toml` assume `~/Documents/photo-tools`. Change `[paths]` if you put it elsewhere.
 - Tests may emit unclosed SQLite connection warnings. The orientation export regression runs when Node.js is on PATH.
 - No lint or type checking is configured.

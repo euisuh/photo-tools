@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 from . import config
+from .metadata import writer_lock
 
 
 def protected(path):
@@ -42,14 +43,14 @@ def inventory(root, tick=None):
     return files
 
 
-def target_path(root, rel):
+def target_path(root, rel, cache=None):
     """Find existing NFD components; refuse symlinks and ambiguous NFC names."""
     key = Path(rel)
     if key.is_absolute() or ".." in key.parts or protected(key):
         raise ValueError(f"Protected relative path: {rel}")
     current = check_root(root)
     for part in key.parts:
-        matches = [p for p in current.iterdir() if config.nfc(p.name) == part] if current.is_dir() else []
+        matches = config.matching_names(current, part, cache) if current.is_dir() else []
         if len(matches) > 1:
             raise ValueError(f"NFC path collision: {rel}")
         current = matches[0] if matches else current / part
@@ -61,13 +62,14 @@ def target_path(root, rel):
 def digest(path, tick=None):
     value = hashlib.sha256()
     with path.open("rb") as stream:
-        before = path.stat()
+        before = os.fstat(stream.fileno())
         while chunk := stream.read(8 << 20):
             value.update(chunk)
             if tick:
                 tick()
         after = path.stat()
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise OSError(f"File changed while hashing: {path}")
     return value.hexdigest()
 
@@ -92,9 +94,10 @@ def sync(source, target, apply=False):
         raise ValueError("Sync roots must not overlap")
     sources, targets = inventory(source), inventory(target)
     copied = conflicts = 0
+    directories = {}
     for rel, path in sources.items():
         try:
-            dest = target_path(target, rel)
+            dest = target_path(target, rel, directories)
             if dest.exists():
                 first, second = path.stat(), dest.stat()
                 conflict = not dest.is_file() or first.st_size != second.st_size or not config.same_mtime(first.st_mtime, second.st_mtime)
@@ -128,23 +131,30 @@ def main(argv=None):
     parser.add_argument("--union", action="store_true", help="union of all plugged volumes, any direction")
     parser.add_argument("--volumes", help="union: comma list, default every configured volume")
     parser.add_argument("--timeout", type=float, default=60, help="union: seconds without progress before a volume is skipped")
+    parser.add_argument("--rehash", action="store_true", help="union: hash all files, ignoring cached hashes")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     if not args.union and not args.to:
         parser.error("--to or --union is required")
+    if args.rehash and not args.union:
+        parser.error("--rehash requires --union")
     try:
         cfg = config.load(args.config)
         from . import db  # moves are written into photos.db: refuse a db with stale mount paths
         db.require_current_roots(cfg)
         if args.union:
             from . import union
-            out = union.union(cfg, args.volumes.split(",") if args.volumes else None, args.apply, args.timeout)
+            out = union.union(cfg, args.volumes.split(",") if args.volumes else None, args.apply, args.timeout, args.rehash)
             return 1 if out["unplaced"] else 0  # a planned file that cannot be placed is a failure
         from . import regroup  # log master moves, replay them on the backup first
-        if args.source == "master" and (cfg["roots"]["master"] / "_index" / "state.csv").exists():
-            regroup.detect(cfg, args.apply)
-            regroup.replay(cfg, args.to, args.apply)
-        sync(cfg["roots"][args.source], cfg["roots"][args.to], args.apply)
+        source, target = (check_root(cfg["roots"][name]) for name in (args.source, args.to))
+        with writer_lock(source, target, enabled=args.apply):
+            for name, root in ((args.source, source), (args.to, target)):
+                config.require_approved(cfg, name, config.volume_id(root))
+            if args.source == "master" and (source / "_index" / "state.csv").exists():
+                regroup._detect(cfg, source, args.apply)
+                regroup._replay(source, target, args.to, args.apply)
+            sync(source, target, args.apply)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"sync: {error}\n")
     return 0

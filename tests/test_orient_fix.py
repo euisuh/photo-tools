@@ -66,6 +66,25 @@ class OrientFix(unittest.TestCase):
             bad = orient_fix.apply(self.cfg, p, do)
         return bad, out.getvalue()
 
+    def test_recovery_refuses_malformed_paths_and_digests(self):
+        protected = self.base / "original.jpg"
+        protected.write_bytes(JPEG)
+        self.f.unlink()
+        row = {"path": REL, "old_sha256": self.old, "new_sha256": "", "status": "started",
+               "quarantine": "original.jpg", "rotation": "cw90"}
+        qdir, _ = orient_fix.dirs(self.m, create=True)
+        for fields in ({"quarantine": str(protected)}, {"quarantine": "../original.jpg"},
+                       {"old_sha256": "../../../" + self.old}, {"new_sha256": "invalid"}):
+            with self.subTest(fields=fields):
+                with mock.patch.object(orient_fix, "journal_rows", return_value=[{**row, **fields}]):
+                    self.assertEqual(orient_fix.recover(self.cfg, self.m, True), (0, 1))
+        qdir.rmdir()
+        qdir.symlink_to(self.base, target_is_directory=True)
+        with mock.patch.object(orient_fix, "journal_rows", return_value=[row]):
+            self.assertEqual(orient_fix.recover(self.cfg, self.m, True), (0, 1))
+        self.assertFalse(self.f.exists())
+        self.assertEqual(protected.read_bytes(), JPEG)
+
     def test_parse_decisions(self):
         s = "a" * 64
         p = self.decisions(f'"{REL}",{s},accept,cw90', f"b.jpg,{s},flip,cw90", f"c.jpg,{s},keep,cw90",

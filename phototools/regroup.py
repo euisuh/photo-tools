@@ -9,9 +9,7 @@ import argparse
 import csv
 import hashlib
 import html
-import os
 import re
-import shutil
 import sqlite3
 import sys
 import time
@@ -20,13 +18,14 @@ from pathlib import Path
 from . import config, db
 from .exif import timestamp
 from .group import cluster
+from .metadata import atomic_output, copy_metadata, metadata_open, writer_lock
 from .sync import check_root, digest, inventory, target_path
 
 IDX = "_index"
 FILES = {
     "ledger": ("changes.csv", ["seq", "ts", "origin", "op", "old_rel", "new_rel", "sha256", "size",
                                "master", "euisuh", "t7", "new_sha256", "reason"]),
-    "state": ("state.csv", ["rel", "size", "mtime", "sha256", "mtime_ns", "ino"]),  # ns/ino: exact cache key
+    "state": ("state.csv", ["rel", "size", "mtime", "sha256", "mtime_ns", "ino", "ctime_ns"]),
     "groups": ("groups.csv", ["folder", "auto_name", "state", "n", "created"]),
     "pending": ("pending_index.csv", ["ts", "op", "rel", "sha256"]),
     "deleted": ("deleted_seen.csv", ["ts", "rel", "sha256"]),
@@ -48,10 +47,11 @@ def now():
 
 def rd(root, key):
     path = root / IDX / FILES[key][0]
-    if not path.exists():
+    try:
+        with metadata_open(path, "r", newline="") as f:
+            rows = [{k: v for k, v in r.items() if k is not None} for r in csv.DictReader(f)]
+    except FileNotFoundError:
         return []
-    with path.open(newline="", encoding="utf-8") as f:
-        rows = [{k: v for k, v in r.items() if k is not None} for r in csv.DictReader(f)]  # extra columns are kept
     if key == "ledger":  # pre-union rows have no origin/master cell: they were minted on master
         for r in rows:
             r["origin"] = r.get("origin") or "master"
@@ -65,17 +65,14 @@ def rd(root, key):
 
 def wr(root, key, rows):
     name, head = FILES[key]
-    (root / IDX).mkdir(exist_ok=True)
     path = root / IDX / name
-    tmp = path.with_suffix(".tmp")
     if key == "ledger" and not any(r.get("new_sha256") or r.get("reason") for r in rows):
         head = head[:-2]  # no delete/replace data yet: keep the old header so old tool copies still work
     head = head + [k for k in dict.fromkeys(k for r in rows for k in r) if k not in head and k not in FILES[key][1]]
-    with tmp.open("w", newline="", encoding="utf-8") as f:  # columns this tool does not know are preserved
+    with atomic_output(path, newline="") as f:  # columns this tool does not know are preserved
         w = csv.DictWriter(f, head, extrasaction="ignore")  # trimmed new_sha256/reason are empty
         w.writeheader()
         w.writerows(rows)
-    os.replace(tmp, path)
 
 
 def stat_row(path):
@@ -85,6 +82,11 @@ def stat_row(path):
 
 def init_state(cfg, force=False):
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master):
+        return _init_state(cfg, master, force)
+
+
+def _init_state(cfg, master, force):
     if rd(master, "state") and not force:
         raise ValueError("state.csv exists; use --force to rebuild")
     con = sqlite3.connect(cfg["paths"]["index_db"])
@@ -105,6 +107,11 @@ def init_state(cfg, force=False):
 
 def detect(cfg, apply=True):
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master, enabled=apply):
+        return _detect(cfg, master, apply)
+
+
+def _detect(cfg, master, apply):
     state = {r["rel"]: r for r in rd(master, "state")}
     if not state:
         raise ValueError("no state.csv; run `init` first")
@@ -243,8 +250,13 @@ def name_for(c, taken):
 
 def plan(cfg, apply=False):
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master, enabled=apply):
+        return _plan(cfg, master, apply)
+
+
+def _plan(cfg, master, apply):
     if apply:
-        detect(cfg, True)
+        _detect(cfg, master, True)
     found = clusters(cfg)
     taken, groups, items, moved = set(), rd(master, "groups"), [], 0
     for c in found:
@@ -272,7 +284,7 @@ def plan(cfg, apply=False):
     print(f"{'applied' if apply else 'plan'}: {len(items)} groups, {total} files{f', moved {moved}' if apply else ''}")
     if apply:
         wr(master, "groups", groups)
-        detect(cfg, True)
+        _detect(cfg, master, True)
     else:
         out = Path(cfg["paths"]["index_db"]).parent.parent / "reports" / "regroup_plan.html"
         out.parent.mkdir(exist_ok=True)
@@ -291,6 +303,11 @@ def replay(cfg, name, apply=False):
     except (KeyError, ValueError):
         print(f"replay {name}: not connected")
         return
+    with writer_lock(master, tgt, enabled=apply):
+        return _replay(master, tgt, name, apply)
+
+
+def _replay(master, tgt, name, apply):
     ledger = rd(master, "ledger")
     moved = absent = conflict = 0
     for r in ledger:
@@ -331,11 +348,10 @@ def replay(cfg, name, apply=False):
     print(f"replay {name}: {'moved' if apply else 'would move'} {moved}, absent {absent}, conflict {conflict}")
     if apply:
         wr(master, "ledger", ledger)
-        (tgt / IDX).mkdir(exist_ok=True)
         for k in ("ledger", "groups"):
             f = master / IDX / FILES[k][0]
             if f.exists():
-                shutil.copy2(f, tgt / IDX / f.name)
+                copy_metadata(f, tgt / IDX / f.name)
 
 
 def status(cfg):
@@ -350,6 +366,11 @@ def status(cfg):
 
 def undo(cfg, from_seq, apply=False):
     master = check_root(cfg["roots"]["master"])
+    with writer_lock(master, enabled=apply):
+        return _undo(cfg, master, from_seq, apply)
+
+
+def _undo(cfg, master, from_seq, apply):
     n = 0
     for r in reversed([r for r in rd(master, "ledger") if r["op"] == "move" and r["origin"] == "master"
                                     and int(r["seq"]) >= from_seq]):
@@ -360,7 +381,7 @@ def undo(cfg, from_seq, apply=False):
                 move_exclusive(new, old)
     print(f"undo: {'moved back' if apply else 'would move back'} {n}")
     if apply:
-        detect(cfg, True)
+        _detect(cfg, master, True)
 
 
 def main(argv=None):
@@ -384,11 +405,17 @@ def main(argv=None):
         elif a.command == "apply":
             plan(cfg, True)
         elif a.command == "replay":
-            replay(cfg, a.to or p.error("--to required"), a.apply)
+            name = a.to or p.error("--to required")
+            for volume in ("master", name):
+                if volume in cfg["roots"]:
+                    config.require_approved(cfg, volume, config.volume_id(cfg["roots"][volume]))
+            replay(cfg, name, a.apply)
         elif a.command == "status":
             status(cfg)
         elif a.command == "mark-indexed":
-            wr(cfg["roots"]["master"], "pending", [])
+            master = check_root(cfg["roots"]["master"])
+            with writer_lock(master):
+                wr(master, "pending", [])
         elif a.command == "undo":
             undo(cfg, a.from_seq or p.error("--from-seq required"), a.apply)
     except (OSError, ValueError, KeyError, sqlite3.Error) as e:

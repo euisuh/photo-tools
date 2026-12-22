@@ -8,11 +8,11 @@ Orientation tag on the master, after copying the original into _index/quarantine
 """
 
 import base64
-import contextlib
 import csv
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +21,8 @@ import time
 import unicodedata
 
 from . import config
-from .ledger import add_row
+from .ledger import HEX, add_row
+from .metadata import metadata_open, writer_lock
 from .regroup import FILES, IDX, now, rd, wr
 from .sync import check_root, digest, target_path
 from .union import fold, move_exclusive, quarantine, state_row
@@ -252,23 +253,6 @@ def durable_wr(master, key, rows):
     fsync_dir(master / IDX)
 
 
-@contextlib.contextmanager
-def lock(master):
-    """One orient writer at a time. A leftover lock is never broken automatically."""
-    p = master / IDX / "orient.lock"
-    p.parent.mkdir(exist_ok=True)
-    try:
-        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        raise OSError(f"{p} exists: another orient-apply is running, or one crashed. Check, then remove it by hand") from None
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
-    try:
-        yield
-    finally:
-        p.unlink(missing_ok=True)
-
-
 def free_name(directory, name):
     dest, n = directory / name, 1
     while os.path.lexists(dest):
@@ -295,17 +279,17 @@ def copy_exclusive(src, dest):
 
 def journal_rows(master):
     p = master / IDX / "orient_journal.csv"
-    if not p.exists():
+    try:
+        with metadata_open(p, "r", newline="") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
         return []
-    with p.open(newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
 
 
 def journal_add(master, row):
     p = master / IDX / "orient_journal.csv"
-    (master / IDX).mkdir(exist_ok=True)
-    new = not p.exists()
-    with p.open("a", newline="", encoding="utf-8") as f:
+    with metadata_open(p, "a", newline="") as f:
+        new = f.tell() == 0
         w = csv.DictWriter(f, JOURNAL)
         if new:
             w.writeheader()
@@ -330,7 +314,7 @@ def refresh_index(cfg, master, rel, new_sha, path):
     st = path.stat()
     state = [r for r in rd(master, "state") if r["rel"] != rel]
     if state or (master / IDX / "state.csv").exists():
-        durable_wr(master, "state", state + [state_row(rel, new_sha, st.st_size, st.st_mtime_ns, st.st_ino)])
+        durable_wr(master, "state", state + [state_row(rel, new_sha, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)])
     pending = rd(master, "pending")
     if not any(r["op"] == "modified" and r["rel"] == rel and r["sha256"] == new_sha for r in pending):
         durable_wr(master, "pending", pending + [{"ts": now(), "op": "modified", "rel": rel, "sha256": new_sha}])
@@ -362,11 +346,32 @@ def finish_edit(cfg, master, j):
     journal_add(master, jrow(j, "done"))
 
 
-def dirs(master):
-    d = master / IDX / "quarantine", master / IDX / "orient_tmp"  # _index is skipped by every inventory
-    for x in d:
-        x.mkdir(parents=True, exist_ok=True)
-    return d
+def dirs(master, create=False):
+    index = master / IDX
+    paths = index / "quarantine", index / "orient_tmp"
+    for path in (index, *paths):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"Unsafe orientation metadata directory: {path}")
+    if create:
+        for path in paths:
+            path.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def recovery_paths(master, row, suffix):
+    old, new, name = (row.get(key) for key in ("old_sha256", "new_sha256", "quarantine"))
+    if not HEX.fullmatch(old or "") or (not HEX.fullmatch(new or "") and
+                                        (new != "" or row["status"] != "started")):
+        raise ValueError("Invalid orientation journal digest")
+    if not name or name in (".", "..") or re.search(r"[/\\\x00]", name):
+        raise ValueError("Invalid orientation quarantine name")
+    path = target_path(master, row["path"])
+    qdir, tdir = dirs(master)
+    q, tmp = qdir / name, tdir / f"{old[:8]}_{path.name}{suffix}"
+    for candidate in (q, tmp):
+        if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+            raise ValueError(f"Unsafe orientation recovery file: {candidate}")
+    return path, q, tmp
 
 
 def edit_one(cfg, master, row):
@@ -376,7 +381,7 @@ def edit_one(cfg, master, row):
     rel, old = row["path"], row["sha256"]
     path = target_path(master, rel)
     before_tags, tag0, want = other_tags(path), tag_of(path), EXIF[row["rotation"]]
-    qdir, tdir = dirs(master)
+    qdir, tdir = dirs(master, create=True)
     q = free_name(qdir, f"{old[:8]}_orient_{path.name}")
     tmp = tdir / f"{old[:8]}_{path.name}.orient-tmp"
     base = {"path": rel, "old_sha256": old, "tag_before": tag0, "rotation": row["rotation"], "quarantine": q.name}
@@ -431,16 +436,19 @@ def edit_one(cfg, master, row):
 
 
 def recover(cfg, master, do_apply=False):
+    with writer_lock(master, enabled=do_apply):
+        return _recover(cfg, master, do_apply)
+
+
+def _recover(cfg, master, do_apply):
     """Resolve unfinished work by comparing the media with the journal's old/new sha."""
     n = bad = 0
-    qdir, tdir = master / IDX / "quarantine", master / IDX / "orient_tmp"
     for (_, old), r in final(journal_rows(master)).items():
         if r["status"] not in ("started", "edited", "ledgered") + UNDO_STATES:
             continue
         rel, new = r["path"], r["new_sha256"]
         try:
-            path = target_path(master, rel)
-            q, tmp = qdir / r["quarantine"], tdir / f"{old[:8]}_{path.name}.orient-tmp"
+            path, q, tmp = recovery_paths(master, r, ".orient-tmp")
             if r["status"] in UNDO_STATES:
                 print(f"{'RECOVER' if do_apply else 'WOULD RECOVER':<14} {rel}: finish the interrupted undo")
                 if do_apply:
@@ -482,9 +490,8 @@ def revert(cfg, master, j):
     undo_ledgered -> undone). Reverse ledger rows (replace new -> old, restore old) are written only when the
     forward replace row exists, so a crash before the forward row leaves nothing to reverse."""
     rel, old, new = j["path"], j["old_sha256"], j["new_sha256"]
-    path = target_path(master, rel)
-    qdir, tdir = dirs(master)
-    q, tmp = qdir / j["quarantine"], tdir / f"{old[:8]}_{path.name}.orient-undo"
+    path, q, tmp = recovery_paths(master, j, ".orient-undo")
+    dirs(master, create=True)
     if j["status"] not in UNDO_STATES:
         journal_add(master, jrow(j, "undo_started"))
     cur = digest(path) if path.is_file() else ""
@@ -528,8 +535,8 @@ def apply(cfg, decisions, do_apply=False):
     rows, errors = read_decisions(decisions)
     for e in errors:
         print(f"SKIP    {e}")
-    with lock(master) if do_apply else contextlib.nullcontext():
-        _, bad = recover(cfg, master, do_apply)
+    with writer_lock(master, enabled=do_apply):
+        _, bad = _recover(cfg, master, do_apply)
         jr = final(journal_rows(master))
         undone = {(fold(r["path"]), r["old_sha256"]) for r in jr.values() if r["status"] == "undone"}
         bad, n = bad + len(errors), 0
@@ -558,13 +565,13 @@ def apply(cfg, decisions, do_apply=False):
 def undo(cfg, do_apply=False):
     master = check_root(cfg["roots"]["master"])
     n = bad = 0
-    with lock(master) if do_apply else contextlib.nullcontext():
+    with writer_lock(master, enabled=do_apply):
         for (_, old), r in final(journal_rows(master)).items():
             if r["status"] not in ACTIVE + UNDO_STATES:
                 continue
             rel, new = r["path"], r["new_sha256"]
             try:
-                path = target_path(master, rel)
+                path, _, _ = recovery_paths(master, r, ".orient-undo")
                 cur = digest(path) if path.is_file() else ""
                 if not new:  # crashed before the edit was recorded: nothing to restore
                     if cur != old:

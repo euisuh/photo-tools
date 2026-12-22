@@ -38,7 +38,7 @@ class Volumes(unittest.TestCase):
     def config(self, home, extra=""):
         home.mkdir(parents=True, exist_ok=True)
         conf = home / "config.toml"
-        conf.write_text(f'[discovery]\nvolumes_dir = "{self.vols}"\n[paths]\nindex_db = "{home}/index/photos.db"\n' + extra)
+        conf.write_text(f'[discovery]\nvolumes_dir = "{self.vols}"\n[paths]\nindex_db = "{home}/index/photos.db"\n' + '\n[approved_volumes]\nmaster = "master-uuid"\nt7 = "t7-uuid"\n' + extra)
         return conf
 
     def root(self, name):
@@ -97,6 +97,19 @@ class Volumes(unittest.TestCase):
         self.assertTrue(any(p.name.endswith("c.jpg") for p in (self.root("t7")).rglob("*.jpg")))
 
     # B: refusals
+    def test_unknown_and_changed_identity_refused_before_copy(self):
+        self.put("master", "private.jpg", A)
+        foreign = self.drive("Foreign", "foreign")
+        code, out = self.union()
+        self.assertEqual(code, 1)
+        self.assertIn("unapproved identity", out)
+        self.assertFalse((foreign / "private.jpg").exists())
+        self.drive("T7", "t7", uuid="replacement")
+        code, out = self.union("--volumes", "master,t7")
+        self.assertEqual(code, 1)
+        self.assertIn("unapproved identity", out)
+        self.assertFalse((self.root("t7") / "private.jpg").exists())
+
     def test_duplicate_name_refused(self):
         self.drive("Other", "t7", uuid="other-uuid")
         code, out = self.union()

@@ -7,6 +7,9 @@
 # volumes_dir = "/Volumes"    # also $PHOTO_TOOLS_VOLUMES_DIR
 # photo_dir = "98_photo"
 # timeout = 20                # seconds before an unresponsive drive is skipped
+# [approved_volumes]         # required for sync; record verified name/UUID pairs locally
+# master = "UUID from the trusted master drive's VOLUME_ID"
+# t7 = "UUID from the trusted t7 drive's VOLUME_ID"
 # [roots]                    # optional hints, one per volume name
 # master = "/Volumes/MyMaster/98_photo"
 # t7     = "/Volumes/MyT7/98_photo"

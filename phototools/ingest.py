@@ -8,6 +8,7 @@ re-hashed equal, or skipped against a library file re-hashed equal now.
 """
 
 import argparse
+from collections import defaultdict
 from datetime import datetime, timezone
 import json
 import os
@@ -35,7 +36,7 @@ def same_file(a, b):
         return False
 
 
-def library_copy(con, sha, fresh, apply, source, mounted=None):
+def library_copy(con, sha, fresh, apply, source, mounted=None, cache=None, legacy=None):
     """(path, None, None) when a library file with this sha, other than `source` itself, re-hashes
     equal on disk now. Else (None, reason, unverified): `reason` is why a row on a mounted volume
     is stale; `unverified` names a row on a volume that is not mounted (cannot be checked now).
@@ -47,12 +48,14 @@ def library_copy(con, sha, fresh, apply, source, mounted=None):
             return f"{rel} (copied in this run)", None, None
         return (dest, None, None) if digest(dest) == sha and not same_file(dest, source) else (None, f"{dest} changed", None)
     reasons, unverified = [], None
-    for root, rel in con.execute("SELECT root, rel_nfc FROM file WHERE sha256=?", (sha,)).fetchall() if con else ():
+    candidates = legacy.get(sha, ()) if legacy is not None else (
+        con.execute("SELECT root, rel_nfc FROM file WHERE sha256=?", (sha,)) if con else ())
+    for root, rel in candidates:
         if mounted is not None and str(Path(root).resolve()) not in mounted:
             unverified = unverified or f"{root}/{rel}"
             continue
         try:
-            path = config.source_path(root, rel)
+            path = config.source_path(root, rel, cache)
             if same_file(path, source):
                 reasons.append(f"{root}/{rel} is the source file itself")
             elif digest(path) == sha:
@@ -61,7 +64,7 @@ def library_copy(con, sha, fresh, apply, source, mounted=None):
                 reasons.append(f"{root}/{rel} has different content now")
         except (OSError, ValueError):
             reasons.append(f"{root}/{rel} no longer exists")
-    return None, "; ".join(reasons) or (None if unverified else "not in library"), unverified
+    return None, "; ".join(reasons) or None, unverified
 
 
 def refuse_delete_source(source, cfg):
@@ -84,11 +87,17 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
     if protected(database):
         raise ValueError("Protected DB path")
     rcon = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) if database.exists() else None
-    known = {r[0] for r in rcon.execute("SELECT sha256 FROM file WHERE sha256 IS NOT NULL")} if rcon else set()
     files = [p for p in inventory(source).values() if p.suffix.lower()[1:] in config.EXTS]
     copies, skips, errors, proven, kept, planned, fresh = [], [], [], [], [], set(), {}
+    directories = {}
     connection = db.connect(database, [source, root]) if apply else None
     try:
+        legacy = None
+        if rcon and not apply and not any(row[1] == "file_sha256" for row in rcon.execute("PRAGMA index_list(file)")):
+            # A dry run against an older DB cannot install the index.
+            legacy = defaultdict(list)
+            for sha, stored_root, rel in rcon.execute("SELECT sha256, root, rel_nfc FROM file WHERE sha256 IS NOT NULL"):
+                legacy[sha].append((stored_root, rel))
         for path in files:
             try:
                 sha = digest(path)
@@ -96,8 +105,8 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 errors.append(f"ERROR   {path}: unreadable ({error})")
                 continue
             recopy = None
-            if sha in known or sha in fresh:
-                where, recopy, unverified = library_copy(rcon, sha, fresh, apply, path, mounted)
+            if rcon or sha in fresh:
+                where, recopy, unverified = library_copy(rcon, sha, fresh, apply, path, mounted, directories, legacy)
                 if where:
                     skips.append(f"SKIP    {path} == {where}")
                     proven.append((path, sha, where))
@@ -114,7 +123,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
             name = config.nfc(path.name)  # original name kept; collisions get _2, _3
             rel, number, duplicate = f"{folder}/{name}", 1, None
             while True:
-                dest = target_path(root, rel)
+                dest = target_path(root, rel, directories)
                 if rel not in planned and dest.exists():
                     if dest.is_file() and not same_file(dest, path) and digest(dest) == sha:
                         duplicate = f"{root}/{rel}"  # same name, same content: already in the library
@@ -147,7 +156,6 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
             else:
                 proven.append((path, sha, dest))
             planned.add(rel)
-            known.add(sha)
             fresh[sha] = (rel, dest)
     finally:
         if connection:
