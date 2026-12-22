@@ -10,10 +10,11 @@ def fill(db, root, chunk_mb=8):
         raise ValueError("chunk_mb must be positive")
     root = Path(root).resolve()
     count = 0
+    directories = {}
     rows = db.execute("SELECT id,rel_nfc FROM file WHERE root=? AND sha256 IS NULL ORDER BY id", (str(root),)).fetchall()
     try:
         for row in rows:
-            path = source_path(root, row["rel_nfc"])
+            path = source_path(root, row["rel_nfc"], directories)
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 before = path.stat()

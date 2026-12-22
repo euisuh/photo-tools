@@ -1,5 +1,6 @@
 """Deterministic metadata-only tag proposals."""
 
+from bisect import bisect_left
 import csv
 from pathlib import PurePosixPath
 import re
@@ -68,23 +69,42 @@ def tags_for(record, folder_hints, neighbours):
         location = {k: slug(hints[k]) for k in ("country", "place") if hints.get(k)}
         for namespace, value in location.items():
             add(f"{namespace}:{value}", "medium", "folder")
-    else:
-        taken = timestamp(record.get("taken_utc"))
-        candidates = []
-        for neighbour in neighbours:
-            other_path = PurePosixPath(nfc(neighbour.get("rel", neighbour.get("rel_nfc", ""))))
-            other_time = timestamp(neighbour.get("taken_utc"))
-            if other_path.parent != path.parent or not taken or not other_time or bool(taken.tzinfo) != bool(other_time.tzinfo):
-                continue
-            gps_tags = [t for t in neighbour.get("tags", []) if t[2] == "gps" and t[0].startswith(("country:", "place:"))]
-            delta = abs((taken - other_time).total_seconds())
-            if gps_tags and delta <= record.get("neighbour_hours", 3) * 3600:
-                candidates.append((delta, str(other_path), gps_tags))
-        if candidates:
-            for tag, _, _ in min(candidates)[2]:
-                add(tag, "medium", "nbr")
-                namespace, value = tag.split(":", 1)
-                location[namespace] = value
+    elif neighbours:
+        if not isinstance(neighbours, GPSNeighbours):
+            neighbours = GPSNeighbours(neighbours)
+        for tag, _, _ in neighbours.nearest(path, timestamp(record.get("taken_utc")),
+                                             record.get("neighbour_hours", 3)):
+            add(tag, "medium", "nbr")
+            namespace, value = tag.split(":", 1)
+            location[namespace] = value
     if not location:
         add("status:needs-review")
     return tags
+
+
+class GPSNeighbours:
+    def __init__(self, records):
+        buckets = {}
+        for record in records:
+            tags = [t for t in record.get("tags", []) if t[2] == "gps" and t[0].startswith(("country:", "place:"))]
+            taken = timestamp(record.get("taken_utc")) if tags else None
+            if taken is None:
+                continue
+            path = PurePosixPath(nfc(record.get("rel", record.get("rel_nfc", ""))))
+            by_time = buckets.setdefault((path.parent, bool(taken.tzinfo)), {})
+            candidate = str(path), tags
+            if taken not in by_time or candidate < by_time[taken]:
+                by_time[taken] = candidate
+        self.buckets = {key: (sorted(by_time), by_time) for key, by_time in buckets.items()}
+
+    def nearest(self, path, taken, hours):
+        if taken is None:
+            return []
+        times, by_time = self.buckets.get((path.parent, bool(taken.tzinfo)), ([], {}))
+        i = bisect_left(times, taken)
+        candidates = [(abs((taken - t).total_seconds()), *by_time[t]) for t in times[max(0, i - 1):i + 1]]
+        if candidates:
+            delta, _, tags = min(candidates)
+            if delta <= hours * 3600:
+                return tags
+        return []

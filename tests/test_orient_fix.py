@@ -5,10 +5,12 @@ import contextlib
 import csv
 import hashlib
 import io
+import json
 import os
 import stat
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -51,7 +53,8 @@ class OrientFix(unittest.TestCase):
         self.f.write_bytes(JPEG)
         self.old = sha(self.f)
         self.db = self.base / "local" / "photos.db"
-        self.cfg = {"roots": {"master": self.m}, "paths": {"index_db": self.db}}
+        self.cfg = {"roots": {"master": self.m}, "paths": {"index_db": self.db},
+                    "approved_volumes": {"master": "mmmmmmmm-0000"}}
 
     def decisions(self, *rows, head="path,sha256,action,rotation"):
         p = self.base / "orient_decisions.csv"
@@ -63,6 +66,25 @@ class OrientFix(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             bad = orient_fix.apply(self.cfg, p, do)
         return bad, out.getvalue()
+
+    def test_recovery_refuses_malformed_paths_and_digests(self):
+        protected = self.base / "original.jpg"
+        protected.write_bytes(JPEG)
+        self.f.unlink()
+        row = {"path": REL, "old_sha256": self.old, "new_sha256": "", "status": "started",
+               "quarantine": "original.jpg", "rotation": "cw90"}
+        qdir, _ = orient_fix.dirs(self.m, create=True)
+        for fields in ({"quarantine": str(protected)}, {"quarantine": "../original.jpg"},
+                       {"old_sha256": "../../../" + self.old}, {"new_sha256": "invalid"}):
+            with self.subTest(fields=fields):
+                with mock.patch.object(orient_fix, "journal_rows", return_value=[{**row, **fields}]):
+                    self.assertEqual(orient_fix.recover(self.cfg, self.m, True), (0, 1))
+        qdir.rmdir()
+        qdir.symlink_to(self.base, target_is_directory=True)
+        with mock.patch.object(orient_fix, "journal_rows", return_value=[row]):
+            self.assertEqual(orient_fix.recover(self.cfg, self.m, True), (0, 1))
+        self.assertFalse(self.f.exists())
+        self.assertEqual(protected.read_bytes(), JPEG)
 
     def test_parse_decisions(self):
         s = "a" * 64
@@ -385,6 +407,39 @@ class OrientFix(unittest.TestCase):
             code = cli.main(["--config", str(conf), "orient-apply", "--decisions", str(self.decisions(f"{REL},{self.old},accept,cw90"))])
         self.assertEqual(code, 0)
         self.assertIn("dry run", out.getvalue())
+
+
+class ReviewExport(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs Node to exercise the review page JavaScript")
+    def test_first_tile_exports_its_own_path_sha_and_action(self):
+        tiles = [{"p": f"photo,{i}.jpg", "s": str(i) * 64, "r": "cw90", "c": 1} for i in range(1, 4)]
+        script = orient_fix.PAGE.split("<script>")[1].split("</script>")[0].replace("__PAGE__", "3")
+        dom = """
+const elements = new Map();
+function element() {
+    return {children: [], style: {}, appendChild(child) { this.children.push(child); },
+            remove() {}, click() {}, set id(id) { elements.set(id, this); }};
+}
+global.document = {
+    body: element(),
+    getElementById(id) {
+        if (!elements.has(id)) elements.set(id, element());
+        return elements.get(id);
+    },
+    createElement: element,
+    createTextNode(text) { return text; }
+};
+global.Blob = class { constructor(parts) { console.log(parts.join("")); } };
+global.URL = {createObjectURL() { return "blob:csv"; }};
+"""
+        setup = "document.getElementById('d').textContent = " + json.dumps(json.dumps(tiles)) + ";"
+        select = "document.getElementById('t0').children[3].children[0].onchange();"
+        export = "document.getElementById('exp').onclick();"
+        result = subprocess.run(["node"], input="\n".join((dom, setup, script, select, export)),
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(list(csv.reader(result.stdout.lstrip("\ufeff").strip().splitlines())),
+                         [["path", "sha256", "action", "rotation"],
+                          ["photo,1.jpg", "1" * 64, "accept", "cw90"]])
 
 
 class MoveAsideRace(unittest.TestCase):

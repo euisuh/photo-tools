@@ -25,7 +25,10 @@ def connect(path, roots=()):
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     connection.executescript(SCHEMA)
-    if "taken_local" not in {r[1] for r in connection.execute("PRAGMA table_info(file)")}:
+    columns = {r[1] for r in connection.execute("PRAGMA table_info(file)")}
+    if "sha256" in columns:
+        connection.execute("CREATE INDEX IF NOT EXISTS file_sha256 ON file(sha256)")
+    if "taken_local" not in columns:
         # camera-local taken time recorded by ingest; grouping uses it when there is no filename prefix
         connection.execute("ALTER TABLE file ADD COLUMN taken_local TEXT NULL")
     return connection
@@ -87,12 +90,17 @@ def stale_roots(db_path, roots, ids, hints=None, explicit=None):
         stored = con.execute("SELECT root, count(*) FROM file GROUP BY root").fetchall()
     finally:
         con.close()
-    current = {str(r) for r in roots.values()}
+    current = {str(r): ids[n]["uuid"] for n, r in roots.items() if n in ids}
     by_uuid = {i["uuid"]: n for n, i in ids.items() if n in roots}
     by_hint = {str(Path(v).expanduser()): n for n, v in (hints or {}).items() if v and n in roots}
     moves, unmapped = [], []
+    for old in known.keys() & current.keys():
+        if known[old] != current[old]:
+            raise ValueError(f"photos.db records drive uuid {known[old]} at {old}, "
+                             f"but mounted drive uuid is {current[old]}")
+    mounted = {str(r) for r in roots.values()}
     for old, rows in stored:
-        if old in current:
+        if old in mounted:
             continue
         u = known.get(old)
         name = (explicit or {}).get(old) or by_uuid.get(u) or by_hint.get(old)

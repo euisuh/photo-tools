@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import unicodedata
 
-from phototools import config, db, exif, geo, group, hashing, rules
+from phototools import config, db, exif, geo, group, hashing, orient_fix, regroup, rules
 from phototools.cli import main, report
 
 HERE = Path(__file__).resolve().parents[1]
@@ -88,6 +89,24 @@ class PhotoToolsTests(unittest.TestCase):
                        {"tags": [("country:qatar", "medium", "folder")]}):
             tags = rules.tags_for(record, {}, [dict(neighbour, **change)])
             self.assertIn("status:needs-review", [t[0] for t in tags])
+
+    def test_neighbour_index_preserves_ties_and_timezone_boundaries(self):
+        def record(path, taken, place):
+            return {"rel": path, "taken_utc": taken, "tags": [("place:" + place, "high", "gps")]}
+
+        index = rules.GPSNeighbours([
+            record("folder/z.jpg", "2025-01-01T10:00:00Z", "loses-time-tie"),
+            record("folder/b.jpg", "2025-01-01T12:00:00+02:00", "loses-offset-tie"),
+            record("folder/a.jpg", "2025-01-01T12:00:00Z", "wins"),
+            record("folder/naive.jpg", "2025-01-01T11:00:00", "naive"),
+            record("other/a.jpg", "2025-01-01T11:00:00Z", "other-folder"),
+        ])
+        target = {"rel": "folder/query.jpg", "taken_utc": "2025-01-01T11:00:00Z"}
+        self.assertIn(("place:wins", "medium", "nbr"), rules.tags_for(target, {}, index))
+        target["taken_utc"] = "2025-01-01T12:00:00+02:00"
+        self.assertIn(("place:loses-offset-tie", "medium", "nbr"), rules.tags_for(target, {}, index))
+        target["taken_utc"] = "2025-01-01T11:00:00"
+        self.assertIn(("place:naive", "medium", "nbr"), rules.tags_for(target, {}, index))
 
     def test_geo_nearest_and_global_edges(self):
         self.assertEqual(len((FIXTURES / "geonames.txt").read_text().splitlines()), 30)
@@ -169,11 +188,11 @@ class PhotoToolsTests(unittest.TestCase):
         db.index(connection, self.root)
         original = config.source_path
         calls = []
-        def missing(root, rel):
+        def missing(root, rel, cache=None):
             calls.append(rel)
             if rel == "b.jpg":
                 raise OSError("fixture failure")
-            return original(root, rel)
+            return original(root, rel, cache)
         with patch("phototools.hashing.source_path", side_effect=missing):
             with self.assertRaisesRegex(OSError, "fixture failure"):
                 hashing.fill(connection, self.root)
@@ -227,7 +246,7 @@ class PhotoToolsTests(unittest.TestCase):
         metadata.write_text("".join(json.dumps(item) + "\n" for item in raw))
         cfg = self.base / "config.toml"
         cfg.write_text(f'[roots]\nmaster = "{self.root.as_posix()}"\n' + (HERE / "config.toml").read_text()
-                       .replace('~/Documents/photo-tools/index/photos.db', (self.base / '_index/photos.db').as_posix())
+                       .replace('index/photos.db', (self.base / '_index/photos.db').as_posix())
                        .replace('places.csv"', (HERE / 'places.csv').as_posix() + '"')
                        .replace('data/cities15000.txt', (FIXTURES / 'geonames.txt').as_posix()))
         (self.root / "_index").mkdir(exist_ok=True)
@@ -241,14 +260,52 @@ class PhotoToolsTests(unittest.TestCase):
         self.addCleanup(connection.close)
         self.assertEqual(connection.execute("SELECT count(*) FROM tag WHERE tag='country:qatar' AND src='gps'").fetchone()[0], 1)
 
+    def test_html_reports_refuse_hardlinked_media(self):
+        media = self.root / "a.jpg"
+        media.write_bytes(b"original photo")
+        index = self.base / "index" / "photos.db"
+        cfg = {"roots": {"master": self.root}, "paths": {"index_db": index}}
+        connection = db.connect(index)
+        self.addCleanup(connection.close)
+        report_dir = self.base / "reports"
+        report_dir.mkdir()
+        out = report_dir / "regroup_plan.html"
+        os.link(media, out)
+        orient_dir = self.base / "orientation"
+        orient_dir.mkdir()
+        with patch.object(regroup, "clusters", return_value=[]):
+            for write in (lambda: report(connection, out, [self.root]),
+                          lambda: orient_fix.review(cfg, orient_dir, out),
+                          lambda: regroup.plan(cfg)):
+                with self.subTest(write=write), self.assertRaisesRegex(OSError, "single-link"):
+                    write()
+                self.assertEqual(media.read_bytes(), b"original photo")
+
     def test_modules_write_only_temp_artifacts(self):
         active = [False]
         writes = []
+        from phototools import metadata
+        real_open = os.open
+        directories, opening = {}, []
+
+        def track_open(path, flags, *args, dir_fd=None):
+            full_path = directories[dir_fd] / path if dir_fd is not None else Path(path)
+            opening.append(full_path)
+            try:
+                fd = real_open(path, flags, *args, dir_fd=dir_fd)
+            finally:
+                opening.pop()
+            if flags & os.O_DIRECTORY:
+                directories[fd] = full_path
+            return fd
+
         def audit(event, args):
             if not active[0]:
                 return
             if event == "open":
                 path, mode, flags = args
+                if opening:
+                    path = opening[-1]
                 writing = any(c in (mode or "") for c in "wax+") or flags & (1 | 2 | 64 | 512 | 1024)
                 if not writing or isinstance(path, int):
                     return
@@ -273,7 +330,8 @@ class PhotoToolsTests(unittest.TestCase):
                 record = {"rel": "a.jpg", "lat": 25.28, "lon": 51.52, "cities": self.cities}
                 db.save_tags(connection, 1, rules.tags_for(record, {}, []))
                 connection.commit()
-                report(connection, self.root / "_index/review.html", [self.root])
+                with patch.object(metadata.os, "open", track_open):
+                    report(connection, self.root / "_index/review.html", [self.root])
                 with patch("phototools.exif.subprocess.run", return_value=type("Result", (), {"stdout": json.dumps([{"SourceFile": str(self.root / 'a.jpg')}])})()):
                     exif.dump(self.root, self.root / "_index/exif.jsonl")
                 group.propose([{"taken_utc": "2025-01-01T00:00:00Z"}], 15)

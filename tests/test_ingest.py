@@ -1,15 +1,18 @@
 """Ingest: original names, printed results, RECOPY on stale db rows, --delete-source, grouping."""
 
 import contextlib
+import errno
 import hashlib
 import io
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import sys
 import unittest
+from unittest.mock import patch
 
-from phototools import db, ingest, regroup
+from phototools import db, ingest, regroup, sync
 
 STAMP = 1_714_730_400  # 2024-05-03
 
@@ -28,7 +31,8 @@ class Ingest(unittest.TestCase):
         self.dbp = self.base / "home/index/photos.db"
         self.conf = self.base / "config.toml"
         self.conf.write_text(f'[discovery]\nvolumes_dir = "{self.vols}"\n[paths]\nindex_db = "{self.dbp}"\n'
-                             '[grouping]\ngap_hours = 12\ndistance_km = 50\nmin_cluster_files = 8\nmax_span_days = 7\n')
+                             '[grouping]\ngap_hours = 12\ndistance_km = 50\nmin_cluster_files = 8\nmax_span_days = 7\n'
+                             '[approved_volumes]\nmaster = "m-uuid"\nt7 = "t-uuid"\n')
 
     def put(self, base, rel, data, mtime=STAMP):
         p = base / rel
@@ -45,6 +49,46 @@ class Ingest(unittest.TestCase):
             except SystemExit as e:
                 code = e.code
         return code, out.getvalue()
+
+    def test_interrupted_copy_stays_outside_visible_archive(self):
+        payload = b"x" * 100_000
+        self.put(self.src, "a.jpg", payload)
+
+        def interrupted(source, target, length):
+            target.write(source.read(10))
+            raise OSError("interrupted copy")
+
+        with patch("shutil.copyfileobj", interrupted):
+            self.assertEqual(self.run_ingest("--apply")[0], 1)
+        self.assertEqual(sync.inventory(self.root), {})
+        self.assertEqual(self.run_ingest("--apply")[0], 0)
+        self.assertEqual({rel: p.read_bytes() for rel, p in sync.inventory(self.root).items()},
+                         {"2024/2024-Q2 Dump/a.jpg": payload})
+        self.assertEqual([p.read_bytes() for p in (self.root / "_index/quarantine").iterdir()], [payload[:10]])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS exclusive rename")
+    def test_publish_without_hardlinks_uses_exclusive_rename(self):
+        source = self.put(self.src, "a.jpg", b"whole photo")
+        destination = self.root / "2024/2024-Q2 Dump/a.jpg"
+        with patch("phototools.union.os.link", side_effect=OSError(errno.ENOTSUP, "no hard links")):
+            self.assertEqual(self.run_ingest("--apply")[0], 0)
+        self.assertEqual(destination.read_bytes(), source.read_bytes())
+        self.assertEqual(list((self.root / "_index/ingest_tmp").iterdir()), [])
+
+    def test_source_replaced_during_proof_drive_validation_is_kept(self):
+        source = self.put(self.src, "a.jpg", b"original")
+        original = ingest.config.require_approved
+
+        def replace_source(cfg, name, ident):
+            if (self.root / "2024/2024-Q2 Dump/a.jpg").exists():
+                self.put(self.src, "replacement", b"unrelated").replace(source)
+            return original(cfg, name, ident)
+
+        with patch.object(ingest.config, "require_approved", replace_source):
+            code, output = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1)
+        self.assertIn("source changed", output)
+        self.assertEqual(source.read_bytes(), b"unrelated")
 
     def test_original_name_collisions_and_printed_results(self):
         self.put(self.src, "IMG_1.jpg", b"one")
@@ -199,6 +243,50 @@ class Ingest(unittest.TestCase):
         self.assertTrue(src.exists())
         self.assertIn("source file itself", out)
 
+    def test_wrong_uuid_rejects_destination_and_duplicate_proof(self):
+        src = self.put(self.src, "a.jpg", b"dup")
+        identity = self.root / "_index/VOLUME_ID"
+        identity.write_text("name=master\nuuid=wrong\n")
+        for flags in ((), ("--apply", "--delete-source")):
+            code, out = self.run_ingest(*flags)
+            self.assertEqual(code, 1, out)
+            self.assertIn("unapproved identity", out)
+        self.assertFalse(self.dbp.exists())
+        self.assertFalse(list(self.root.rglob("*.jpg")))
+
+        identity.write_text("name=master\nuuid=m-uuid\n")
+        backup = self.vols / "T7" / "98_photo"
+        lib = self.put(backup, "2024/a.jpg", b"dup")
+        ident = backup / "_index/VOLUME_ID"
+        ident.parent.mkdir()
+        ident.write_text("name=t7\nuuid=wrong\n")
+        with contextlib.closing(db.connect(self.dbp)) as con, con:
+            con.execute("INSERT INTO file(root,rel_nfc,size,sha256) VALUES(?,?,?,?)",
+                        (str(backup), "2024/a.jpg", 3, hashlib.sha256(b"dup").hexdigest()))
+        code, out = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1, out)
+        self.assertIn("unapproved identity", out)
+        self.assertEqual(src.read_bytes(), lib.read_bytes())
+        self.assertFalse(list(self.root.rglob("*.jpg")))
+
+    def test_delete_source_rechecks_proof_volume_uuid(self):
+        from unittest.mock import patch
+        src = self.put(self.src, "a.jpg", b"dup")
+        self.assertEqual(self.run_ingest("--apply")[0], 0)
+        identity = self.root / "_index/VOLUME_ID"
+        real = ingest.library_copy
+
+        def swap_identity(*args):
+            result = real(*args)
+            identity.write_text("name=master\nuuid=wrong\n")
+            return result
+
+        with patch.object(ingest, "library_copy", swap_identity):
+            code, out = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1, out)
+        self.assertIn("unapproved identity", out)
+        self.assertEqual(src.read_bytes(), b"dup")
+
 
 class PartialMount(unittest.TestCase):
     """Any subset of drives may be plugged in. Rows of an unplugged drive are unverifiable."""
@@ -215,7 +303,8 @@ class PartialMount(unittest.TestCase):
             (r / "_index/VOLUME_ID").write_text(f"name={n}\nuuid={n}-uuid\n")
             roots[n] = r.resolve()
         conf = self.base / f"conf_{'_'.join(names)}.toml"
-        conf.write_text(f'[discovery]\nvolumes_dir = "{vols}"\n[paths]\nindex_db = "{self.dbp}"\n')
+        conf.write_text(f'[discovery]\nvolumes_dir = "{vols}"\n[paths]\nindex_db = "{self.dbp}"\n'
+                        '[approved_volumes]\nmaster = "master-uuid"\nt7 = "t7-uuid"\n')
         self.conf = conf
         return roots
 

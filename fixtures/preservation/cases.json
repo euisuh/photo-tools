@@ -1,0 +1,54 @@
+{
+  "unicode-names": {
+    "volumes": {
+      "master": {"여행/서울.jpg": "city"},
+      "t7": {"여행/서울.jpg": "city"}
+    },
+    "expected": {
+      "master": {"여행/서울.jpg": "city"},
+      "t7": {"여행/서울.jpg": "city"}
+    }
+  },
+  "unproven-partial": {
+    "volumes": {
+      "master": {"trip/a.jpg": "complete photo"},
+      "t7": {"trip/a.jpg": "comp"}
+    },
+    "preserve_on": ["master", "t7"]
+  },
+  "same-size-same-mtime": {
+    "volumes": {
+      "master": {"trip/a.jpg": "original"},
+      "t7": {"trip/a.jpg": "modified"}
+    },
+    "preserve_on": ["master", "t7"]
+  },
+  "disconnected-drive": {
+    "volumes": {
+      "master": {"desk/a.jpg": "desk copy"},
+      "t7": {}
+    },
+    "offline": {"portable/b.jpg": "offline copy"},
+    "expected": {
+      "master": {"desk/a.jpg": "desk copy"},
+      "t7": {"desk/a.jpg": "desk copy"}
+    }
+  },
+  "unapproved-drive": {
+    "volumes": {
+      "master": {"private/a.jpg": "personal"},
+      "t7": {},
+      "unknown": {}
+    },
+    "unapproved": ["unknown"],
+    "refuse": true
+  },
+  "malformed-identity": {
+    "volumes": {
+      "master": {"private/a.jpg": "personal"},
+      "t7": {}
+    },
+    "invalid_identity": "t7",
+    "refuse": true
+  }
+}

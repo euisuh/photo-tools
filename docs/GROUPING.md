@@ -22,4 +22,4 @@ Times are UTC when the EXIF carried an offset and camera-local otherwise. A burs
 
 The folder is `YYYY/YYYY-MM-DD [place ]그룹 xxxx`: the date of the first photo, a place when all tagged places in the cluster agree, the word 그룹 (group) and a short hash of the first path to keep names unique. Rename the folder to adopt it; it is then never regrouped.
 
-`plan` writes an HTML report and changes nothing. `apply` moves the files on the master, appends `move` rows to the ledger and the other drives replay them at the next union sync. `undo --from-seq N --apply` reverses moves from a ledger sequence number. Moves use an exclusive rename that cannot replace an existing path.
+`plan` writes an HTML report and changes nothing. `apply` moves the files on the master, appends `move` rows to the ledger and the other drives replay them at the next union sync. `undo --from-seq N --apply` reverses moves from a ledger sequence number. Undo keeps files whose SHA-256 differs from the ledger and exits with status 1 if any eligible move has a hash mismatch. Moves use an exclusive rename that cannot replace an existing path.

@@ -20,11 +20,15 @@ def verify(roots, sample=200, seed=None):
     mismatch = 0
     for name, files in inventories[1:]:
         details = {"missing": sorted(base.keys() - files.keys()),
-                   "extra": sorted(files.keys() - base.keys()), "differs": [], "hash-mismatch": []}
+                   "extra": sorted(files.keys() - base.keys()), "differs": [], "size-mismatch": [], "hash-mismatch": []}
+        mismatch += len(details["missing"])
         for rel in sorted(base.keys() & files.keys()):
             first, second = base[rel].stat(), files[rel].stat()
             if (first.st_size, first.st_mtime // 2) != (second.st_size, second.st_mtime // 2):
                 details["differs"].append(rel)
+            if first.st_size != second.st_size:
+                details["size-mismatch"].append(rel)
+                mismatch += 1
             if rel in hashes and hashes[rel] != digest(files[rel]):
                 details["hash-mismatch"].append(rel)
                 mismatch += 1
@@ -39,18 +43,29 @@ def verify(roots, sample=200, seed=None):
     return report, int(mismatch > 0)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="config.toml")
-    parser.add_argument("--roots", default="master,euisuh,t7", help="First root is the baseline")
+def arguments(parser):
+    parser.add_argument("--config", default=argparse.SUPPRESS)
+    parser.add_argument("--roots", help="Comma-separated roots, first is baseline (default: mounted approved roots)")
     parser.add_argument("--sample", type=int, default=200)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--out", type=Path, default=Path(f"reports/verify_{datetime.now():%Y-%m}.html"))
     parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args(argv)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(config="config.toml")
+    arguments(parser)
+    return run(parser.parse_args(argv), parser)
+
+
+def run(args, parser):
     try:
         cfg = config.load(args.config)
-        roots = {name: cfg["roots"][name] for name in args.roots.split(",")}
+        names = args.roots.split(",") if args.roots else sorted(
+            (name for name in cfg.get("approved_volumes", {}) if name in cfg["roots"]),
+            key=lambda name: name != "master")
+        roots = {name: cfg["roots"][name] for name in names}
         out = config.safe_output(args.out, cfg["roots"].values())
         if protected(out):
             raise ValueError("Protected report path")
@@ -65,7 +80,6 @@ def main(argv=None):
         return code
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"verify: {error}\n")
-
 
 
 if __name__ == "__main__":

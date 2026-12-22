@@ -30,13 +30,14 @@ Any subset may be plugged in. Drives are found by `98_photo/_index/VOLUME_ID` (`
 
 The user can put new photos or videos on any drive, usually T7. Then:
 
-1. `sh scripts/sync.sh --union` (every drive that answers) or `--volumes master,t7`. Dry run. Read the summary and `reports/union_<ts>.html`. A dry run writes exactly two things: the on-drive hash cache `_index/union/cache.csv` and the local HTML report in `~/Documents/photo-tools/reports/` (refused if that path resolves inside a drive).
+1. Verify each intended drive's `VOLUME_ID` name and UUID and record the pair under `[approved_volumes]` in the local config. Run `sh scripts/sync.sh --union` or select a subset with `--volumes master,t7`. Read the dry-run summary and `reports/union_<ts>.html`. The run updates the on-drive hash cache and the local HTML report. Add `--rehash` to bypass all cached hashes.
 2. If the plan only adds files and renames, rerun with `--apply`.
 3. Each volume ends with the union of all files. A drive that is not plugged in catches up on the next union run.
 4. New files copied onto the master land in `_index/pending_index.csv`. Refresh the index (index refresh): `python3 -m phototools dump`, `index`, `hash`, `tag`, then `sh scripts/regroup.sh mark-indexed`.
 5. Optional grouping of dumps: `sh scripts/regroup.sh plan`, show the report, then `apply` after approval.
 
 Ingesting from a card or phone: `sh scripts/ingest.sh SRC --root t7` (or `master`), dry run, then `--apply`. Afterwards run the union sync above. Do not ingest the same card to two roots; sync copies it.
+Ingest requires an approved name and UUID for every discovered photo drive, including drives used to prove duplicates. If approval fails, check the drive label and `[approved_volumes]` before retrying.
 Ingest refuses a source inside any `98_photo` (so not `T7/98_photo/New`). Intake folder for files already on a drive: use a sibling of `98_photo` on the same volume, e.g. `/Volumes/T7/Intake`, and run `ingest.sh /Volumes/T7/Intake --root t7`. Without `--delete-source` the Intake folder keeps its files (delete them by hand once verified); with it, only re-hashed duplicates are removed. Files dropped directly into `98_photo/New` are covered by `sync.sh --union` instead (they are copied to the other drives as they are, but not renamed into a Dump).
 Adding on T7 alone, then plugging in the master: `sync.sh --union` copies the new files to the master and lists them in `_index/pending_index.csv`; then the index refresh. Nothing diverges because ingest only wrote new files and a t7 row in photos.db.
 
@@ -59,7 +60,7 @@ Adding on T7 alone, then plugging in the master: `sync.sh --union` copies the ne
 | "Check the drives" | `regroup.sh status`, `verify_monthly.sh`, union dry run |
 | "Delete these duplicates / files" | Automated (2026-12-16). Write a plan CSV `path,keeper[,sha256,reason]` (paths relative to the master; keeper = the copy that stays, same bytes). `python3 -m phototools ledger-delete --plan plan.csv` (dry run, show it), then with approval `--apply`: the master moves each file into `_index/quarantine/` and logs a `delete` row. Then union sync (dry run, then `--apply`): every plugged drive quarantines the same path after checking sha256 and a keeper copy, and never copies it back. A drive plugged in later catches up at its next union run. Undo: `ledger-restore --path P --sha256 S --apply`, then union sync |
 | "I edited a file in place (e.g. rotated via EXIF Orientation)" | After the edit on the master: plan CSV `path,old_sha256,new_sha256`, `python3 -m phototools ledger-replace --plan plan.csv` (dry run), then `--apply`, then union sync: other drives take the new version at the same path, the old one goes to their `_index/quarantine/`, a stale drive never republishes it |
-| "Fix sideways photos before 2010" | Automated (2026-12-16), master only. (1) `python3 -m phototools orient-review` (read-only) writes `~/Documents/photo-tools/reports/orient_review_pre2010.html`: scored 0.50-0.90 candidates not yet applied, current display orientation, 3-way choice per tile, Export gives `orient_decisions.csv` (path,sha256,action,rotation). (2) `python3 -m phototools orient-apply --decisions orient_decisions.csv` (dry run, show it), then with approval `--apply`: per file the sha256 must match, the edited copy is built in `_index/orient_tmp/`, the original is renamed (never overwritten, never unlinked) into `_index/quarantine/<sha8>_orient_<name>`, then the copy is renamed into place only if the path is still free; only the EXIF Orientation tag differs (other tags checked; `exiftool -o` keeps MakerNotes and the embedded thumbnail byte for byte). `_index/orient.lock` allows one writer (remove a stale one by hand); an interrupted run is finished by the next `--apply`, a `replace` ledger row and `_index/orient_journal.csv` row are logged, state.csv/pending_index/photos.db follow. (3) union sync: other drives take the new version. Undo: `orient-apply --undo [--apply]` restores the originals, logs the reverse `replace` plus a `restore` row; an undone file is not re-applied |
+| "Fix sideways photos before 2010" | Automated (2026-12-16), master only. (1) `python3 -m phototools orient-review` (read-only) writes `~/Documents/photo-tools/reports/orient_review_pre2010.html`: scored 0.50-0.90 candidates not yet applied, current display orientation, 3-way choice per tile, Export gives `orient_decisions.csv` (path,sha256,action,rotation). (2) `python3 -m phototools orient-apply --decisions orient_decisions.csv` (dry run, show it), then with approval `--apply`: per file the sha256 must match, the edited copy is built in `_index/orient_tmp/`, the original is renamed (never overwritten, never unlinked) into `_index/quarantine/<sha8>_orient_<name>`, then the copy is renamed into place only if the path is still free; only the EXIF Orientation tag differs (other tags checked; `exiftool -o` keeps MakerNotes and the embedded thumbnail byte for byte). `_index/orient.lock` coordinates sync, regroup, ledger, and orientation writers (check running processes before removing a stale lock); an interrupted run is finished by the next `--apply`, a `replace` ledger row and `_index/orient_journal.csv` row are logged, state.csv/pending_index/photos.db follow. (3) union sync: other drives take the new version. Undo: `orient-apply --undo [--apply]` restores the originals, logs the reverse `replace` plus a `restore` row; an undone file is not re-applied |
 
 Order for a new batch: import or add, union sync, index refresh on the master, optional grouping, union sync again.
 
@@ -67,9 +68,9 @@ Order for a new batch: import or add, union sync, index refresh on the master, o
 
 | Task | Command |
 | --- | --- |
-| Union sync, dry run | `sh scripts/sync.sh --union [--volumes master,t7,euisuh] [--timeout 60]` |
+| Union sync, dry run | `sh scripts/sync.sh --union [--volumes master,t7,euisuh] [--timeout 60] [--rehash]` |
 | Union sync, apply | same, plus `--apply` |
-| Legacy one-way copy | `sh scripts/sync.sh --from master --to t7` (still works; never copies into master) |
+| Legacy one-way copy | `sh scripts/sync.sh --from master --to t7` (volumes without union state or backup-origin ledger rows only) |
 | Detect renames/moves on the master | `sh scripts/regroup.sh detect --apply` |
 | Status of pending moves | `sh scripts/regroup.sh status` |
 | Undo a grouping | `sh scripts/regroup.sh undo --from-seq N --apply` |
@@ -99,10 +100,10 @@ Order for a new batch: import or add, union sync, index refresh on the master, o
 - photos.db stores the master's absolute mount path. After a drive rename every db-using command refuses with a `rehome-root` message instead of re-indexing under the new path; run it.
 - euisuh: a hang is skipped after `--timeout` seconds with "skip euisuh: no response". Do not retry in a loop; tell the user.
 - A drive that is not plugged in is simply not part of that run. Files only on it appear on the others at its next union run.
-- `conflict:` lines and "changed during sync" listings need the user. The run exits nonzero.
+- Union exits nonzero for unresolved ledger conflicts and files it cannot place. Inspect the report for those issues and any path conflicts preserved as separate copies.
 - A file removed by hand on one drive is still copied back from another. Deletions propagate only as ledger tombstones (`ledger-delete`).
 - Old tool copies (`_index/photo-tools/` on a drive, see its `VERSION`) crash writing a ledger that has `new_sha256`/`reason` data, i.e. after the first `ledger-delete`/`ledger-replace` row. Update every drive's tool copy before the first `--apply`. This version keeps unknown ledger columns when it rewrites a ledger; old copies do not, so refreshing them is mandatory, not optional. Ledgers without such rows stay in the old format.
-- A tombstone stays forever: re-adding the same bytes at a deleted path gets them quarantined again until `ledger-restore`. Ingest does not read the ledger yet: a card holding a replaced file's old bytes is ingested as new.
+- A delete tombstone stays active until `ledger-restore`. A confirmed replacement can make an earlier version from the same origin current again. Union refuses unresolved replacement cycles. Ingest does not read the ledger yet, so a card holding a replaced file's old bytes is ingested as new.
 - Credentials and 401/403: not relevant here; this is all local.
 
 ## Not yet verified

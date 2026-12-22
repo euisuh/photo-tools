@@ -18,12 +18,13 @@ What the tools expect on disk. The library root on each drive is a folder called
     deleted_seen.csv         files seen missing (reported, never propagated as deletes)
     union/                   hash cache, apply journal and last plan of the union sync
     quarantine/              files moved out by ledger-delete, ledger-replace, orient-apply
-    orient_tmp/, orient.lock, orient_journal.csv     orientation-fix working state
+    orient_tmp/, orient_journal.csv                  orientation-fix working state
+    orient.lock                                    shared archive writer lock
 ```
 
 ## Volume identity
 
-A drive is found by scanning `<volumes dir>/*/98_photo/_index/VOLUME_ID`, not by its mount name, so renaming a drive in Finder does not matter. The volumes dir is `/Volumes` unless `[discovery].volumes_dir` or `$PHOTO_TOOLS_VOLUMES_DIR` says otherwise. The tools stop if two drives claim the same `name` or `uuid`, or if a `98_photo` has no valid `VOLUME_ID`. A drive that does not answer within `[discovery].timeout` seconds is skipped.
+A drive is found by scanning `<volumes dir>/*/98_photo/_index/VOLUME_ID`, not by its mount name, so renaming a drive in Finder does not matter. The volumes dir is `/Volumes` unless `[discovery].volumes_dir` or `$PHOTO_TOOLS_VOLUMES_DIR` says otherwise. The tools stop if two drives claim the same `name` or `uuid`, or if a `98_photo` has no valid `VOLUME_ID`. A drive that does not answer within `[discovery].timeout` seconds is skipped. Synchronization requires the exact pair in the local `[approved_volumes]` table. The lock filename is retained for compatibility with earlier orientation tools.
 
 The recognised names are `master`, `t7` and `euisuh`. The master is the index authority: `photos.db` lives outside every drive (`[paths].index_db`) and the tools refuse a path inside a drive.
 

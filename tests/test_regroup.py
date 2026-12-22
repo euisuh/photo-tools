@@ -1,14 +1,16 @@
 import os, sqlite3, tempfile, unittest
 from pathlib import Path
-from phototools import regroup
+from phototools import db, regroup
 
 
 def make(tmp):
     cfg = {"roots": {"master": Path(tmp, "m"), "euisuh": Path(tmp, "e")},
            "paths": {"index_db": Path(tmp, "x", "i", "photos.db")},
            "grouping": {"gap_hours": 12, "distance_km": 50, "min_cluster_files": 3, "max_span_days": 7}}
-    for r in cfg["roots"].values():
-        r.mkdir()
+    cfg["approved_volumes"] = {name: f"test-{name}" for name in cfg["roots"]}
+    for name, root in cfg["roots"].items():
+        (root / "_index").mkdir(parents=True)
+        (root / "_index/VOLUME_ID").write_text(f"name={name}\nuuid=test-{name}\n")
     cfg["paths"]["index_db"].parent.mkdir(parents=True)
     return cfg
 
@@ -20,6 +22,45 @@ def put(root, rel, data):
 
 
 class Regroup(unittest.TestCase):
+    def test_move_reconciles_stale_db_destination_and_tags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = make(Path(folder).resolve())
+            master = cfg["roots"]["master"]
+            put(master, "old.jpg", b"photo")
+            connection = db.connect(cfg["paths"]["index_db"])
+            self.addCleanup(connection.close)
+            with connection:
+                connection.executemany("INSERT INTO file(id,root,rel_nfc) VALUES (?,?,?)",
+                                       [(1, str(master), "old.jpg"), (2, str(master), "new.jpg")])
+                db.save_tags(connection, 1, [("state:keep", "high", "test")])
+                db.save_tags(connection, 2, [("state:stale", "high", "test")])
+            regroup.init_state(cfg)
+            (master / "old.jpg").rename(master / "new.jpg")
+            regroup.detect(cfg)
+            self.assertEqual([tuple(r) for r in connection.execute("SELECT id,rel_nfc FROM file")],
+                             [(1, "new.jpg")])
+            self.assertEqual([tuple(r) for r in connection.execute("SELECT file_id,tag FROM tag")],
+                             [(1, "state:keep")])
+
+    def test_replay_merges_backup_only_rows_before_writing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = make(Path(folder).resolve())
+            master, backup = (cfg["roots"][name] for name in ("master", "euisuh"))
+            row = dict(seq=1, ts="2026-01-01", origin="euisuh", op="move",
+                       old_rel="old.jpg", new_rel="new.jpg", sha256="a" * 64, size=5, euisuh="done")
+            regroup.wr(backup, "ledger", [row])
+            self.assertEqual(regroup.replay(cfg, "euisuh", True), 0)
+            self.assertEqual(regroup.rd(master, "ledger"), regroup.rd(backup, "ledger"))
+            self.assertEqual(regroup.rd(backup, "ledger")[0]["origin"], "euisuh")
+
+    def test_regroup_writer_refuses_unapproved_master(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = make(Path(folder).resolve())
+            cfg["approved_volumes"]["master"] = "different"
+            with self.assertRaisesRegex(ValueError, "unapproved identity"):
+                regroup.init_state(cfg)
+            self.assertFalse((cfg["roots"]["master"] / "_index/state.csv").exists())
+
     def test_detect_move_replay_undo(self):
         with tempfile.TemporaryDirectory(dir=os.path.realpath("/private/tmp")) as t:
             cfg = make(t)
@@ -49,6 +90,21 @@ class Regroup(unittest.TestCase):
             regroup.undo(cfg, 1, True)
             self.assertTrue((m / "2020/2020-Q1 Dump/a.jpg").exists())
             self.assertEqual(len(regroup.rd(m, "ledger")), 2)  # undo logged as a move too
+
+    def test_undo_refuses_changed_file_in_preview_and_apply(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = make(Path(t).resolve())
+            master = cfg["roots"]["master"]
+            db.connect(cfg["paths"]["index_db"]).close()
+            put(master, "dump/a.jpg", b"old")
+            regroup.init_state(cfg)
+            (master / "dump/a.jpg").rename(master / "a.jpg")
+            regroup.detect(cfg, True)
+            (master / "a.jpg").write_bytes(b"new")
+            for apply in (False, True):
+                self.assertEqual(regroup.undo(cfg, 1, apply), 1)
+                self.assertEqual((master / "a.jpg").read_bytes(), b"new")
+                self.assertFalse((master / "dump/a.jpg").exists())
 
     def test_replay_hash_mismatch_is_conflict(self):
         with tempfile.TemporaryDirectory(dir=os.path.realpath("/private/tmp")) as t:

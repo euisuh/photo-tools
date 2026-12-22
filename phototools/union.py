@@ -19,20 +19,23 @@ by sha256, and writes per-volume metadata (ledger first, then state.csv, pending
 after every action succeeded. A planned file that cannot be placed is listed and fails the run.
 """
 
+from contextlib import ExitStack
 import csv
+import ctypes
 import html
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
+import sys
+import threading
 import time
 from . import config
 from .config import guarded
-from .regroup import BACKUPS, IDX, FILES, now, rd, record_moves, wr
+from .metadata import atomic_output, copy_metadata, metadata_open, writer_lock
+from .regroup import IDX, FILES, LEGACY_CELLS, now, rd, record_moves, wr
 from .sync import check_root, copy_new, digest, inventory, target_path
 
-CELLS = ("master",) + BACKUPS
 RANK = {"done": 3, "absent": 2, "conflict": 1}
 COPY_NAME = re.compile(r"^(.+)__from-([^/]+?)-([0-9a-f]{8})(?:-\d+)?$")
 BAD_NAME = re.compile(r'[\x00-\x1f"*:<>?\\|]|[. ]$')  # exFAT refuses these
@@ -60,7 +63,7 @@ def bad_name(rel):
     return any(BAD_NAME.search(part) for part in PurePosixPath(rel).parts)
 
 
-def move_exclusive(old, new, sha=None, on_open=None):
+def move_exclusive(old, new, sha=None, on_open=None, *, allow_copy=True):
     """Move that can never replace `new`: a hard link fails if `new` exists; where links are
     unsupported (exFAT) an exclusive `xb` copy is made instead. The source goes only after
     the destination is proven to hold its bytes."""
@@ -71,12 +74,30 @@ def move_exclusive(old, new, sha=None, on_open=None):
     except FileExistsError:
         raise
     except OSError:
+        if not allow_copy:
+            if sys.platform != "darwin":
+                raise
+            # macOS can publish on volumes without hard links via an exclusive rename.
+            rename = ctypes.CDLL(None, use_errno=True).renamex_np
+            if rename(os.fsencode(old), os.fsencode(new), 0x4):  # RENAME_EXCL
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), new)
+            return
         copy_new(old, new, on_open)  # FileExistsError if new appeared
     finish_move(old, new, sha)
 
 
 class Changed(OSError):
     """Content differs from the planned sha after the move step: both names are kept."""
+
+
+def require_distinct_entries(old, new):
+    # Hard links are valid recovery destinations. Aliased spellings of one name are not.
+    if old == new or (old.is_file() and new.is_file() and old.samefile(new)
+                      and old.parent.samefile(new.parent)
+                      and (old.name == new.name
+                           or not {old.name, new.name} <= set(os.listdir(old.parent)))):
+        raise ValueError(f"Move source and destination are the same directory entry: {old} / {new}")
 
 
 def finish_move(old, new, sha):
@@ -95,26 +116,34 @@ def probe(name, root, tick):
     root = check_root(root)
     os.listdir(root)
     tick()
+    for directory in (root / IDX, udir(root), udir(root) / "reports"):
+        if directory.is_symlink():
+            raise ValueError(f"Symlinked union metadata: {directory}")
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.is_symlink():
+                    raise ValueError(f"Symlinked union metadata: {path}")
     fields = config.volume_id(root)  # requires name= and uuid=
     if fields["name"] != name:
         raise ValueError(f"{root / IDX / 'VOLUME_ID'} says name={fields['name']!r}, expected {name!r}")
     return root, fields
 
 
-def read_csv(path):
-    if not path.exists():
-        return []
-    with path.open(newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+def read_metadata(path):
+    try:
+        with metadata_open(path, "r") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return ""
 
 
-def state_row(rel, sha, size, mtime_ns, ino):
-    return {"rel": rel, "size": size, "mtime": mtime_ns // 10**9, "sha256": sha, "mtime_ns": mtime_ns, "ino": ino}
+def state_row(rel, sha, size, mtime_ns, ino, ctime_ns=None):
+    return {"rel": rel, "size": size, "mtime": mtime_ns // 10**9, "sha256": sha, "mtime_ns": mtime_ns, "ino": ino, "ctime_ns": ctime_ns}
 
 
-def scan(name, root, cache_path, skip, tick):
+def scan(name, root, cache_path, skip, tick, rehash=False):
     """Inventory with sha256. A cached sha (state.csv, then the on-drive resumable cache) is reused
-    only on an exact (size, mtime_ns, inode) match; rows without mtime_ns/ino are never trusted."""
+    only on an exact (size, mtime_ns, inode, ctime_ns) match."""
     files = {rel: p for rel, p in inventory(root, tick).items() if fold(rel) not in skip}
     seen = {}
     for rel in files:
@@ -122,22 +151,33 @@ def scan(name, root, cache_path, skip, tick):
             raise ValueError(f"{name}: case-only path collision: {seen[fold(rel)]} / {rel}")
         seen[fold(rel)] = rel
     prev = {r["rel"]: r for r in rd(root, "state")}
-    cache = {r["rel"]: r for r in read_csv(cache_path)}  # last row wins
+    cache = {}
+    try:
+        with metadata_open(cache_path, "r", newline="") as stream:
+            reader = csv.DictReader(stream)
+            legacy = reader.fieldnames != FILES["state"][1]
+            if not legacy:
+                cache = {r["rel"]: r for r in reader}  # last row wins
+    except FileNotFoundError:
+        legacy = False
+    if legacy:
+        with atomic_output(cache_path):
+            pass
     stats, todo = {}, []
     for rel, path in files.items():
         st = path.stat()
         tick()
-        key, sha = [st.st_size, st.st_mtime_ns, st.st_ino], None
-        for rows in (prev, cache):
+        key, sha = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns], None
+        for rows in () if rehash else (prev, cache):
             r = rows.get(rel)
             try:
-                if r and len(r["sha256"]) == 64 and r.get("mtime_ns") and r.get("ino") \
-                        and [int(r["size"]), int(r["mtime_ns"]), int(r["ino"])] == key:
+                if r and len(r["sha256"]) == 64 and r.get("mtime_ns") and r.get("ino") and r.get("ctime_ns") \
+                        and [int(r["size"]), int(r["mtime_ns"]), int(r["ino"]), int(r["ctime_ns"])] == key:
                     sha = r["sha256"]
                     break
             except (TypeError, ValueError):  # truncated cache line after a crash
                 pass
-        stats[rel] = [*key, sha]
+        stats[rel] = [*key[:3], sha, key[3]]
         if not sha:
             todo.append(rel)
     total = sum(stats[r][0] for r in todo)
@@ -145,7 +185,7 @@ def scan(name, root, cache_path, skip, tick):
         print(f"warning: {name}: {len(todo)} of {len(files)} files ({total / 1e9:.1f} GB) not in sha cache; "
               f"hashing them all (resumable via {cache_path})")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with cache_path.open("a", newline="", encoding="utf-8") as f:
+    with metadata_open(cache_path, "a", newline="", buffering=1) as f:
         w = csv.DictWriter(f, FILES["state"][1])
         if f.tell() == 0:
             w.writeheader()
@@ -153,10 +193,9 @@ def scan(name, root, cache_path, skip, tick):
         done = 0
         for i, rel in enumerate(todo, 1):
             stats[rel][3] = digest(files[rel], tick)
-            w.writerow(state_row(rel, stats[rel][3], *stats[rel][:3]))
+            tick()
+            w.writerow(state_row(rel, stats[rel][3], *stats[rel][:3], stats[rel][4]))
             done += stats[rel][0]
-            if i % 100 == 0:
-                f.flush()
             if time.monotonic() - shown >= PROGRESS_SECONDS or i == len(todo):
                 shown = time.monotonic()
                 rate = done / max(shown - start, 1e-6)
@@ -165,9 +204,10 @@ def scan(name, root, cache_path, skip, tick):
     return {"prev": prev, "stats": stats}
 
 
-def merge_ledgers(copies):
+def merge_ledgers(copies, volumes=()):
     """Union of rows by (origin, seq); cells merged done > absent > conflict > ''.
     A row whose content differs between copies keeps the origin volume's (else the longest ledger's)."""
+    cells = set(LEGACY_CELLS).union(volumes)
     sizes = {v: len(rows) for v, rows in copies}
     by_key, notes = {}, []
     for v, rows in copies:
@@ -182,8 +222,8 @@ def merge_ledgers(copies):
             if sig(r) != sig(row):
                 notes.append(f"ledger row {key[0]}:{key[1]} differs on {v}; kept {got[0][0]}'s copy")
                 continue
-            for c in CELLS:
-                if RANK.get(r[c], 0) > RANK.get(row[c], 0):
+            for c in cells:
+                if RANK.get(r.get(c), 0) > RANK.get(row.get(c), 0):
                     row[c] = r[c]
         merged.append(row)
     merged.sort(key=lambda r: (r["ts"], r["origin"], int(r["seq"])))
@@ -197,12 +237,12 @@ def detect(name, scanned, ledger, ts):
     gone, new = sorted(prev.keys() - cur.keys()), sorted(cur.keys() - prev.keys())
     modified = sorted(r for r in cur.keys() & prev.keys() if cur[r] != prev[r]["sha256"])
     pool = {}
-    for rel in gone:
+    for rel in reversed(gone):
         pool.setdefault(prev[rel]["sha256"], []).append(rel)
     moves, fresh = [], []
     for rel in new:
         if pool.get(cur[rel]):
-            moves.append((pool[cur[rel]].pop(0), rel))
+            moves.append((pool[cur[rel]].pop(), rel))
         else:
             fresh.append(rel)
     seq = max([int(r["seq"]) for r in ledger if r["origin"] == name] + [0])
@@ -216,7 +256,7 @@ def detect(name, scanned, ledger, ts):
             continue
         seq += 1
         row = {"seq": seq, "ts": ts, "origin": name, "op": "move", "old_rel": old, "new_rel": rel,
-               "sha256": cur[rel], "size": stats[rel][0], **{c: "" for c in CELLS}, name: "done"}
+               "sha256": cur[rel], "size": stats[rel][0], name: "done"}
         ledger.append(row)
         latest[cur[rel]] = row
     lost = sorted(r for rels in pool.values() for r in rels)
@@ -224,15 +264,15 @@ def detect(name, scanned, ledger, ts):
 
 
 class View:
-    """Virtual inventory of one volume: fold(rel) -> [rel, sha, size, mtime_ns, ino], plus sha -> rels."""
+    """Virtual inventory of one volume: fold(rel) -> [rel, sha, size, mtime_ns, ino, ctime_ns], plus sha -> rels."""
 
     def __init__(self, stats):
         self.held, self.shas = {}, {}
-        for rel, (size, mtime_ns, ino, sha) in stats.items():
-            self.add(rel, sha, size, mtime_ns, ino)
+        for rel, (size, mtime_ns, ino, sha, ctime_ns) in stats.items():
+            self.add(rel, sha, size, mtime_ns, ino, ctime_ns)
 
-    def add(self, rel, sha, size, mtime_ns, ino):
-        self.held[fold(rel)] = [rel, sha, size, mtime_ns, ino]
+    def add(self, rel, sha, size, mtime_ns, ino, ctime_ns=None):
+        self.held[fold(rel)] = [rel, sha, size, mtime_ns, ino, ctime_ns]
         self.shas.setdefault(sha, set()).add(rel)
 
     def drop(self, rel):
@@ -243,7 +283,7 @@ class View:
     def restat(self, rel, path):
         sha = self.drop(rel)[1]
         st = path.stat()
-        self.add(rel, sha, st.st_size, st.st_mtime_ns, st.st_ino)
+        self.add(rel, sha, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)
 
 
 def replay(vols, views, ledger, out):
@@ -258,11 +298,11 @@ def replay(vols, views, ledger, out):
             continue
         sha = r["sha256"]
         for v in vols:
-            if v == r["origin"] or r[v]:
+            if v == r["origin"] or r.get(v) in ("done", "absent"):
                 continue
             view = views[v]
             # Same sha moved differently by two volumes: master wins, else the earliest.
-            beaten = any(x is not r and x["origin"] != v and not x[v] and rank(x) < rank(r)
+            beaten = any(x is not r and x["origin"] != v and x.get(v) not in ("done", "absent") and rank(x) < rank(r)
                          for x in rivals[(sha, fold(r["old_rel"]))])
             o, n = view.held.get(fold(r["old_rel"])), view.held.get(fold(r["new_rel"]))
             if n and n[1] == sha:
@@ -283,11 +323,16 @@ def replay(vols, views, ledger, out):
 
 def tombstones(ledger):
     """(fold(path), sha256) -> the delete/replace row that kills that placement. A later `restore`
-    row with the same key voids it (undo); a newer delete after that kills it again."""
+    row voids it. A confirmed replacement can revive an earlier version from the same origin."""
     dead = {}
     for r in ledger:  # replay order
         key = (fold(r["old_rel"]), r["sha256"])
         if r["op"] in ("delete", "replace"):
+            if r["op"] == "replace" and r.get(r["origin"]) == "done":
+                revived = (key[0], r["new_sha256"])
+                previous = dead.get(revived)
+                if previous and previous["op"] == "replace" and previous["origin"] == r["origin"] and revived != key:
+                    del dead[revived]
             dead[key] = r
         elif r["op"] == "restore":
             dead.pop(key, None)
@@ -303,12 +348,14 @@ def replay_tombstones(vols, views, ledger, out, dead):
 
     def current(row):
         """Newest version of a replace chain at the same path (A->B, B->C gives C)."""
-        seen = {row["sha256"]}
+        seen = set()
         while True:
+            if row["sha256"] in seen:
+                raise ValueError(f"Unresolved replacement cycle at {row['old_rel']}")
+            seen.add(row["sha256"])
             nxt = dead.get((fold(row["old_rel"]), row["new_sha256"]))
-            if not nxt or nxt["op"] != "replace" or nxt["new_sha256"] in seen:
+            if not nxt or nxt["op"] != "replace":
                 return row["new_sha256"]
-            seen.add(row["new_sha256"])
             row = nxt
 
     retire = []
@@ -375,7 +422,7 @@ def plan_retires(views, retire, ledger, out, dead):
 
 
 def plan_copies(vols, views, ledger, out, dead=()):
-    excluded = {(v, fold(r["new_rel"]), r["sha256"]) for r in ledger if r["op"] == "move" for v in vols if r[v] == "conflict"}
+    excluded = {(v, fold(r["new_rel"]), r["sha256"]) for r in ledger if r["op"] == "move" for v in vols if r.get(v) == "conflict"}
     placements = {}
     for v in vols:
         for rel, sha, size, *_ in views[v].held.values():
@@ -385,11 +432,13 @@ def plan_copies(vols, views, ledger, out, dead=()):
     for rel, sha in placements:
         bases.setdefault(sha, set()).add(fold(base_of(rel, sha)))
     out["duplicates"] = sorted(sha for sha, b in bases.items() if len(b) > 1)
+    present = {v: {(sha, fold(base_of(rel, sha))) for rel, sha, *_ in views[v].held.values()} for v in vols}
     for (rel, sha), (src, size) in sorted(placements.items()):
         base = base_of(rel, sha)
+        key = sha, fold(base)
         for v in vols:
             view = views[v]
-            if any(fold(base_of(x, sha)) == fold(base) for x in view.shas.get(sha, ())):
+            if key in present[v]:
                 continue  # placement (or one of its conflict copies) already there
             if (v, fold(rel), sha) in excluded and view.shas.get(sha):
                 continue  # move conflict: v keeps its own placement of this sha
@@ -406,24 +455,23 @@ def plan_copies(vols, views, ledger, out, dead=()):
                 out["unplaced"].append(f"{v}: {dest} (sha {sha[:8]} from {src}) cannot be created: name or parent is a file")
                 continue
             view.add(dest, sha, size, None, None)
+            present[v].add((sha, fold(base_of(dest, sha))))
             out["actions"].append({"kind": "copy", "vol": v, "src_vol": src, "src_rel": rel, "rel": dest,
                                    "sha": sha, "size": size, "status": "pending"})
 
 
 def save(path, plan):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
+    with atomic_output(path) as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
 
 
 def quarantine(root, rel, notes, sha=None):
     """Move a file (partial copy, tombstoned or replaced placement) into _index/quarantine/ (never deleted)."""
     path = target_path(root, rel)
     qdir = root / IDX / "quarantine"
+    if (root / IDX).is_symlink() or qdir.is_symlink():
+        raise ValueError(f"Symlinked quarantine: {qdir}")
     qdir.mkdir(parents=True, exist_ok=True)
     sha = sha or digest(path)
     dest, n = qdir / f"{sha[:8]}_{path.name}", 1
@@ -447,7 +495,7 @@ def read_journal(path, uuid, notes=None):
     """(rel, sha) -> last record of this drive (uuid). Apply appends a record before it creates a
     destination. Records of another uuid are ignored and reported."""
     out, foreign = {}, 0
-    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else ():
+    for line in read_metadata(path).splitlines():
         try:
             rec = json.loads(line)
             if rec.get("uuid") != uuid:
@@ -476,7 +524,11 @@ def resume(roots, idents, apply, notes):
     suspect = {}
     for v, root in roots.items():
         last, uuid = udir(root) / "plan.json", idents[v]["uuid"]
-        old = json.loads(last.read_text(encoding="utf-8")) if last.exists() else {"complete": True, "uuid": uuid}
+        try:
+            with metadata_open(last, "r") as stream:
+                old = json.load(stream)
+        except FileNotFoundError:
+            continue
         if old.get("uuid") != uuid:
             notes.append(f"{v}: ignored {last}: written for drive uuid {old.get('uuid')}, this drive is {uuid}")
             continue
@@ -495,11 +547,13 @@ def resume_volume(v, root, entries, journal, apply, notes):
         if a["status"] != "pending":
             continue
         path = target_path(root, a["rel"])
+        src = target_path(root, a["src_rel"]) if a["kind"] == "move" else None
+        if src:
+            require_distinct_entries(src, path)
         if not path.is_file() or not ours(journal.get((a["rel"], a["sha"])), path):
             continue
         size = path.stat().st_size
         if size == a["size"] and digest(path) == a["sha"]:
-            src = target_path(root, a["src_rel"]) if a["kind"] == "move" else None
             if src and src.is_file() and apply:
                 finish_move(src, path, a["sha"])
                 notes.append(f"{a['vol']}: finished interrupted move {a['src_rel']} -> {a['rel']}")
@@ -525,19 +579,19 @@ def refuse(a, view, out, ledger, why):
     out["unplaced"].append(f"{a['vol']}: {a['rel']}: {why}")
 
 
-def apply_tombstone(roots, a, root, view, note, out, ledger):
+def apply_tombstone(roots, a, root, view, note, out, ledger, directories):
     """retire: quarantine P once P and a keeper on the same drive hash to the tombstoned sha.
     replace: verify the new version at its source, quarantine the old one, copy the new one in."""
-    path = target_path(root, a["rel"])
+    path = target_path(root, a["rel"], directories)
     old = a.get("old_sha", a["sha"])
     if not path.is_file() or digest(path) != old:
         return refuse(a, view, out, ledger, "changed since plan; left alone")
     if a["kind"] == "retire":
-        keeper = target_path(root, a["keeper"])
+        keeper = target_path(root, a["keeper"], directories)
         if not keeper.is_file() or digest(keeper) != a["sha"]:
             return refuse(a, view, out, ledger, f"keeper {a['keeper']} missing or changed; left alone")
     else:
-        src = target_path(roots[a["src_vol"]], a["src_rel"])
+        src = target_path(roots[a["src_vol"]], a["src_rel"], directories)
         if not src.is_file() or digest(src) != a["sha"]:
             return refuse(a, view, out, ledger, f"source {a['src_rel']} on {a['src_vol']} missing or changed; left alone")
     note(a, quarantine=True)
@@ -549,7 +603,7 @@ def apply_tombstone(roots, a, root, view, note, out, ledger):
             pass
     else:
         note(a, start=True)
-        dst = target_path(root, a["rel"])
+        dst = target_path(root, a["rel"], directories)
         try:
             copy_new(src, dst, lambda st: note(a, ino=st.st_ino))
         except FileExistsError:
@@ -565,11 +619,11 @@ def apply_tombstone(roots, a, root, view, note, out, ledger):
 
 
 def apply_plan(roots, idents, views, plan, out, ledger):
-    journals = {}
+    journals, directories = {}, {}
 
     def note(a, **rec):  # durable, on the destination drive, before the destination exists or gets data
         if a["vol"] not in journals:
-            journals[a["vol"]] = (udir(roots[a["vol"]]) / "journal.jsonl").open("a", encoding="utf-8")
+            journals[a["vol"]] = metadata_open(udir(roots[a["vol"]]) / "journal.jsonl", "a")
         jf = journals[a["vol"]]
         jf.write(json.dumps({"uuid": idents[a["vol"]]["uuid"], "rel": a["rel"], "sha": a["sha"], **rec},
                             ensure_ascii=False) + "\n")
@@ -577,15 +631,15 @@ def apply_plan(roots, idents, views, plan, out, ledger):
         os.fsync(jf.fileno())
 
     try:
-        for i, a in enumerate(plan["actions"], 1):
+        for a in plan["actions"]:
             if a["status"] != "pending":
                 continue
             root, view = roots[a["vol"]], views[a["vol"]]
             if a["kind"] in ("retire", "replace"):
-                apply_tombstone(roots, a, root, view, note, out, ledger)
+                apply_tombstone(roots, a, root, view, note, out, ledger, directories)
                 continue
             if a["kind"] == "move":
-                old, new = target_path(root, a["src_rel"]), target_path(root, a["rel"])
+                old, new = target_path(root, a["src_rel"], directories), target_path(root, a["rel"], directories)
                 if digest(old) != a["sha"]:
                     raise OSError(f"replay refused on {a['vol']} (changed since plan): {a['src_rel']}")
                 note(a, ino=old.stat().st_ino)  # a hard link keeps the source inode
@@ -605,10 +659,11 @@ def apply_plan(roots, idents, views, plan, out, ledger):
                     old.parent.rmdir()  # only succeeds when empty
                 except OSError:
                     pass
-                if fold(a["rel"]) in view.held:  # a later retire of this destination already dropped it
+                held = view.held.get(fold(a["rel"]))
+                if held and held[1] == a["sha"]:
                     view.restat(a["rel"], new)
             else:
-                src, dst = target_path(roots[a["src_vol"]], a["src_rel"]), target_path(root, a["rel"])
+                src, dst = target_path(roots[a["src_vol"]], a["src_rel"], directories), target_path(root, a["rel"], directories)
                 note(a, start=True)
                 try:
                     copy_new(src, dst, lambda st, a=a: note(a, ino=st.st_ino))
@@ -622,8 +677,6 @@ def apply_plan(roots, idents, views, plan, out, ledger):
                     raise OSError(f"copy verification failed on {a['vol']}: {a['rel']}")
                 view.restat(a["rel"], dst)
             a["status"] = "done"
-            if i % 50 == 0:
-                save_plans(roots, idents, plan)
     finally:
         for jf in journals.values():
             jf.close()
@@ -634,15 +687,21 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
     """Only after every action succeeded. The ledger goes first on every volume, so a crash
     before state.csv advances re-detects the same moves, which `detect` recognises."""
     done = [a for a in plan["actions"] if a["status"] == "done"]
-    retired = {(a["vol"], fold(a["rel"])) for a in done if a["kind"] == "retire"}
+    final, directories = {}, {}
     for a in done:
-        if a["kind"] == "retire" or (a["vol"], fold(a["rel"])) in retired:
-            continue
-        p = target_path(roots[a["vol"]], a["rel"])
+        key = a["vol"], fold(a["rel"])
+        if a["kind"] == "move":
+            final.pop((a["vol"], fold(a["src_rel"])), None)
+        if a["kind"] == "retire":
+            final.pop(key, None)
+        else:
+            final[key] = a
+    for a in final.values():
+        p = target_path(roots[a["vol"]], a["rel"], directories)
         if not p.is_file() or p.stat().st_size != a["size"]:
             raise OSError(f"post-apply check failed on {a['vol']}: {a['rel']}")
     for v in vols:
-        wr(roots[v], "ledger", ledger)
+        wr(roots[v], "ledger", ledger, cfg.get("approved_volumes", {}))
     if "master" in vols:
         master = roots["master"]
         moves = found["master"]["moves"] + [(a["src_rel"], a["rel"]) for a in done
@@ -671,9 +730,7 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
                 src, dst = roots["master"] / IDX / name, roots[v] / IDX / name
                 if src.is_file() and not (dst.is_file() and (dst.stat().st_size, int(dst.stat().st_mtime))
                                           == (src.stat().st_size, int(src.stat().st_mtime))):
-                    tmp = dst.with_name(name + ".tmp")
-                    shutil.copy2(src, tmp)
-                    os.replace(tmp, dst)
+                    copy_metadata(src, dst)
 
 
 def report(path, vols, out, plan):
@@ -684,16 +741,16 @@ def report(path, vols, out, plan):
                    f"<td>{s['move']}</td><td>{s['retire']}</td><td>{s['replace']}</td><td>{s['restored']}</td></tr>" for v, s in out["summary"].items())
     acts = [f"{a['kind']} {a.get('src_vol', a['vol'])}:{a['src_rel']} -> {a['vol']}:{a['rel']} [{a['status']}]"
             for a in plan["actions"]]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('<!doctype html><meta charset="utf-8"><title>Union sync plan</title>'
-                    f'<h1>Union sync {html.escape(plan["created"])}: {", ".join(vols)}</h1>'
-                    '<table border=1 cellpadding=4><tr><th>volume<th>copies in<th>GB<th>moves<th>quarantined<th>replaced<th>restored</tr>'
-                    f'{rows}</table>' + section("NOT PLACED (run fails until resolved)", out["unplaced"])
-                    + section("Same path, different content (both kept)", sorted(out["path_conflicts"]))
-                    + section("Move conflicts (left where they are)", out["move_conflicts"])
-                    + section("Duplicate placements (kept)", out["duplicates"])
-                    + section("Folder split after move", out["splits"])
-                    + section("Notes", out["notes"]) + section("Actions", acts), encoding="utf-8")
+    with atomic_output(path) as stream:
+        stream.write('<!doctype html><meta charset="utf-8"><title>Union sync plan</title>'
+                        f'<h1>Union sync {html.escape(plan["created"])}: {", ".join(vols)}</h1>'
+                        '<table border=1 cellpadding=4><tr><th>volume<th>copies in<th>GB<th>moves<th>quarantined<th>replaced<th>restored</tr>'
+                        f'{rows}</table>' + section("NOT PLACED (run fails until resolved)", out["unplaced"])
+                        + section("Same path, different content (both kept)", sorted(out["path_conflicts"]))
+                        + section("Move conflicts (left where they are)", out["move_conflicts"])
+                        + section("Duplicate placements (kept)", out["duplicates"])
+                        + section("Folder split after move", out["splits"])
+                        + section("Notes", out["notes"]) + section("Actions", acts))
 
 
 def local_dirs(cfg):
@@ -709,7 +766,7 @@ def local_dirs(cfg):
     return dirs
 
 
-def union(cfg, names=None, apply=False, timeout=60):
+def union(cfg, names=None, apply=False, timeout=60, rehash=False):
     names = names or list(cfg["roots"])
     _, reports = local_dirs(cfg)
     out = {"actions": [], "move_conflicts": [], "path_conflicts": set(), "unplaced": [], "notes": [], "splits": []}
@@ -728,12 +785,38 @@ def union(cfg, names=None, apply=False, timeout=60):
         for b in roots:
             if a != b and (roots[a] == roots[b] or roots[a].is_relative_to(roots[b])):
                 raise ValueError(f"volumes overlap: {a}, {b}")
+    for name, ident in idents.items():
+        config.require_approved(cfg, name, ident)
+    with ExitStack() as locks:
+        held = {}
+        for name in sorted(roots, key=roots.get):
+            held[name] = locks.enter_context(ExitStack())
+            held[name].enter_context(writer_lock(roots[name]))
+            config.require_approved(cfg, name, config.volume_id(roots[name]))
+        return run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, held)
+
+
+def release_after_scan(lock, worker):
+    # A blocked cache write can outlive the timeout. Keep its volume locked until it exits.
+    lease = lock.pop_all()
+
+    def release():
+        worker.join()
+        lease.close()
+
+    threading.Thread(target=release, daemon=True).start()
+
+
+def run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, held):
     suspect = resume(roots, idents, apply, out["notes"])
     scans = {}
     for v in list(roots):
         cache = udir(roots[v]) / "cache.csv"
         try:
-            scans[v] = guarded(lambda tick, v=v, c=cache: scan(v, roots[v], c, suspect.get(v, set()), tick), timeout, v)
+            root = roots[v]
+            scans[v] = guarded(
+                lambda tick, v=v, root=root, cache=cache: scan(v, root, cache, suspect.get(v, set()), tick, rehash),
+                timeout, v, on_timeout=lambda worker: release_after_scan(held[v], worker))
         except TimeoutError as error:
             print(f"skip {v}: {error}")
             out["notes"].append(f"skipped {v}: {error}")
@@ -743,7 +826,8 @@ def union(cfg, names=None, apply=False, timeout=60):
         raise ValueError(f"union needs at least two reachable volumes, have: {', '.join(vols) or 'none'}")
 
     ts = now()
-    ledger, notes = merge_ledgers([(v, rd(roots[v], "ledger")) for v in vols])
+    volumes = cfg.get("approved_volumes", {})
+    ledger, notes = merge_ledgers([(v, rd(roots[v], "ledger", volumes)) for v in vols], volumes)
     out["notes"] += notes
     found = {}
     for v in vols:
@@ -795,12 +879,13 @@ def union(cfg, names=None, apply=False, timeout=60):
         plan["complete"] = True
         save_plans(roots, idents, plan)
         for v in vols:  # every proof is resolved and state.csv now holds every hash
-            (udir(roots[v]) / "journal.jsonl").write_text("")
-            (udir(roots[v]) / "cache.csv").write_text("")
+            for name in ("journal.jsonl", "cache.csv"):
+                with atomic_output(udir(roots[v]) / name):
+                    pass
         report(page, vols, out, plan)
         if "master" in vols:  # a copy of the report travels with the drives
             (udir(roots["master"]) / "reports").mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(page, udir(roots["master"]) / "reports" / page.name)
+            copy_metadata(page, udir(roots["master"]) / "reports" / page.name)
     for line in out["unplaced"]:
         print(f"unplaced: {line}")
     out["plan"], out["ledger"], out["found"] = plan, ledger, found

@@ -8,6 +8,8 @@ import time
 import tomllib
 import unicodedata
 
+from .metadata import metadata_open
+
 PHOTO_EXTS = {"jpg", "jpeg", "heic", "heif", "png", "gif", "tif", "tiff", "webp", "bmp"}
 VIDEO_EXTS = {"mov", "mp4", "m4v", "avi", "mts", "m2ts", "3gp"}
 RAW_EXTS = {"arw", "dng", "cr2", "cr3", "nef", "nrw", "orf", "raf", "rw2", "pef"}
@@ -23,12 +25,15 @@ def slug(value):
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
 
 
-def guarded(fn, timeout, what):
+def guarded(fn, timeout, what, on_timeout=None):
     """Run fn(tick) in a daemon thread; give up when it stops calling tick for `timeout` s.
     A volume blocked in a kernel read cannot be interrupted, only abandoned."""
     beat, box = [time.monotonic()], {}
+    cancelled = threading.Event()
 
     def tick():
+        if cancelled.is_set():
+            raise TimeoutError(f"{what}: operation abandoned")
         beat[0] = time.monotonic()
 
     def run():
@@ -42,6 +47,9 @@ def guarded(fn, timeout, what):
     while worker.is_alive():
         worker.join(0.2)
         if worker.is_alive() and time.monotonic() - beat[0] > timeout:
+            cancelled.set()
+            if on_timeout:
+                on_timeout(worker)
             raise TimeoutError(f"{what}: no response for {timeout:g}s")
     if "error" in box:
         raise box["error"]
@@ -61,14 +69,26 @@ class Roots(dict):
 
 def volume_id(root):
     ident = Path(root) / "_index" / "VOLUME_ID"
-    if not ident.is_file():
-        raise ValueError(f"{ident} is missing; every photo volume needs one (name=, uuid=)")
-    fields = {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in
-                                                 ident.read_text(encoding="utf-8").splitlines() if "=" in line)}
+    try:
+        with metadata_open(ident.absolute(), "r") as stream:
+            fields = {k.strip(): v.strip() for k, v in
+                      (line.split("=", 1) for line in stream if "=" in line)}
+    except FileNotFoundError:
+        raise ValueError(f"{ident} is missing; every photo volume needs one (name=, uuid=)") from None
     if not fields.get("name") or not fields.get("uuid"):
         raise ValueError(f"{ident} is unparseable: needs name= and uuid= lines")
     return fields
 
+
+
+def require_approved(cfg, name, ident):
+    if (not name or any(c in name for c in '/\\,:*?"<>|') or name != name.strip()
+            or any(ord(c) < 32 for c in name)
+            or name in {"seq", "ts", "origin", "op", "old_rel", "new_rel", "sha256", "size",
+                        "new_sha256", "reason"}):
+        raise ValueError(f"Invalid ledger volume name: {name!r}")
+    if ident["name"] != name or cfg.get("approved_volumes", {}).get(name) != ident["uuid"]:
+        raise ValueError(f"Volume {name!r} has an unapproved identity. Check its name and UUID against [approved_volumes].")
 
 def discover(volumes_dir, photo_dir, hints, timeout=20):
     """Find photo volumes by their _index/VOLUME_ID, never by mount name. Candidates are
@@ -144,21 +164,36 @@ def media_files(root):
                 yield path
 
 
-def source_path(root, rel):
+def matching_names(directory, part, cache=None):
+    key = nfc(part)
+    if cache is None:
+        return [path for path in directory.iterdir() if nfc(path.name) == key]
+    if directory not in cache:
+        names = {}
+        for path in directory.iterdir():
+            names.setdefault(nfc(path.name), []).append(path)
+        cache[directory] = names
+    matches = [path for path in cache[directory].get(key, ()) if os.path.lexists(path)]
+    # Cache existing names for the run and probe the exact names used for new writes.
+    candidate = directory / part
+    return matches or ([candidate] if os.path.lexists(candidate) else [])
+
+
+def source_path(root, rel, cache=None):
     """Resolve NFC keys to actual (possibly NFD) paths without escaping root."""
     root = Path(root).resolve()
     key = Path(rel)
-    if key.is_absolute() or ".." in key.parts:
+    if key.is_absolute() or ".." in key.parts or "_index" in key.parts:
         raise ValueError("Unsafe relative path")
     current = root
     for part in key.parts:
-        matches = [p for p in current.iterdir() if nfc(p.name) == nfc(part)]
+        matches = matching_names(current, part, cache)
         if len(matches) != 1:
             raise OSError(f"Missing or ambiguous path: {rel}")
         current = matches[0]
         if current.is_symlink() or current.name.lower().endswith(".sparsebundle"):
             raise ValueError("Protected source path")
-    if not current.resolve().is_relative_to(root) or current.suffix.lower()[1:] not in EXTS:
+    if not current.is_file() or not current.resolve().is_relative_to(root) or current.suffix.lower()[1:] not in EXTS:
         raise ValueError("Not an allowed media path")
     return current
 

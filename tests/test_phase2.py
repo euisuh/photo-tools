@@ -30,6 +30,7 @@ class Phase2Tests(unittest.TestCase):
         self.database = self.base / 'index' / 'photos.db'
         self.cfg = self.base / 'config.toml'
         self.cfg.write_text('[roots]\n' + ''.join(f'{k} = "{v}"\n' for k, v in self.roots.items())
+                            + "[approved_volumes]\n" + "".join(f'{k} = "{k}-uuid"\n' for k in self.roots)
                             + f'[paths]\nindex_db = "{self.database}"\n')
         self.stamp = datetime(2024, 5, 3, 10, tzinfo=timezone.utc).timestamp()
 
@@ -90,6 +91,30 @@ class Phase2Tests(unittest.TestCase):
         _, output = self.run_main(ingest.main, [str(self.source), '--apply', '--no-exif'])
         self.assertIn('copied 0, skipped_dupe 1', output)
         self.assertEqual([p for p in self.roots['master'].iterdir() if p.name != '_index'], [])
+
+    def test_sha_lookup_has_an_index_and_sync_reuses_directory_listing(self):
+        connection = db.connect(self.database)
+        try:
+            plan = connection.execute("EXPLAIN QUERY PLAN SELECT rel_nfc FROM file WHERE sha256=?",
+                                      ("fake",)).fetchone()
+            self.assertIn("USING INDEX file_sha256", plan[3])
+        finally:
+            connection.close()
+        source, target = self.roots["master"], self.roots["t7"]
+        for i in range(8):
+            self.file(source, f"trip/{i}.jpg")
+        self.file(target, "trip/existing.jpg")
+        real, lists = Path.iterdir, []
+
+        def track(path):
+            if path == target / "trip":
+                lists.append(path)
+            return real(path)
+
+        with patch.object(Path, "iterdir", track), contextlib.redirect_stdout(io.StringIO()):
+            sync.sync(source, target, apply=True)
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(len(list((target / "trip").glob("*.jpg"))), 9)
 
     def test_sync_missing_conflict_extra_and_idempotence(self):
         source, target = self.roots['master'], self.roots['euisuh']
@@ -160,6 +185,28 @@ class Phase2Tests(unittest.TestCase):
         self.assertIn('&lt;flipped&gt;.jpg', html)
         self.assertNotIn('<flipped>', html)
 
+    def test_verify_fails_on_empty_backup_without_sampling(self):
+        self.file(self.roots['master'], 'missing.jpg')
+        code, output = self.run_main(verify.main, ['--roots', 'master,euisuh', '--sample', '0'])
+        self.assertEqual(code, 1)
+        self.assertIn('missing 1', output)
+        self.assertIn('hash-mismatch 0', output)
+
+    def test_verify_rejects_size_mismatch_without_hash_sampling(self):
+        self.file(self.roots["master"], "short.jpg", b"original")
+        self.file(self.roots["euisuh"], "short.jpg", b"short")
+        self.file(self.roots["master"], "timestamp.jpg")
+        path = self.file(self.roots["euisuh"], "timestamp.jpg")
+        os.utime(path, (self.stamp + 20, self.stamp + 20))
+        args = ["--roots", "master,euisuh", "--sample", "0"]
+        code, output = self.run_main(verify.main, args)
+        self.assertEqual(code, 1)
+        self.assertIn("size-mismatch 1", output)
+        self.file(self.roots["euisuh"], "short.jpg", b"original")
+        code, output = self.run_main(verify.main, args)
+        self.assertEqual(code, 0)
+        self.assertIn("differs 1", output)
+
     def test_verify_seed_and_two_second_buckets(self):
         for i in range(5):
             self.file(self.roots['master'], f'{i}.jpg')
@@ -217,8 +264,9 @@ class Phase2Tests(unittest.TestCase):
         for path in paths:
             text = path.read_text()
             if path.name == 'ingest.py':  # the one proven-safe source deletion (opt-in flag)
-                self.assertEqual(text.count('os.' + 'un' + 'link(path)'), 1)
-                text = text.replace('os.' + 'un' + 'link(path)', '').replace('--' + 'delete-source', '').replace('delete_source', '')
+                source_removal = 'os.' + 'un' + 'link(path.name, dir_fd=parent)'
+                self.assertEqual(text.count(source_removal), 1)
+                text = text.replace(source_removal, '').replace('--' + 'delete-source', '').replace('delete_source', '')
             for term in banned:
                 self.assertNotIn(term, text, str(path))
 
