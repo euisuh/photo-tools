@@ -8,6 +8,7 @@ Plan CSVs: delete `path,keeper[,sha256][,reason]`; replace `path,old_sha256,new_
 """
 
 import csv
+from . import config
 from pathlib import PurePosixPath
 import re
 from .metadata import writer_lock
@@ -29,7 +30,7 @@ def read_plan(path, need):
 def add_row(ledger, op, old, new, sha, size, cell, new_sha="", reason=""):
     seq = max([int(r["seq"]) for r in ledger if r["origin"] == "master"] + [0]) + 1
     row = {"seq": seq, "ts": now(), "origin": "master", "op": op, "old_rel": old, "new_rel": new, "sha256": sha,
-           "size": size, "master": cell, "euisuh": "", "t7": "", "new_sha256": new_sha, "reason": reason}
+           "size": size, "master": cell, "new_sha256": new_sha, "reason": reason}
     ledger.append(row)
     return row
 
@@ -37,6 +38,8 @@ def add_row(ledger, op, old, new, sha, size, cell, new_sha="", reason=""):
 def delete(cfg, plan, apply=False):
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master, enabled=apply):
+        if apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _delete(master, plan, apply)
 
 
@@ -93,6 +96,8 @@ def _delete(master, plan, apply):
 def replace(cfg, plan, apply=False):
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master, enabled=apply):
+        if apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _replace(master, plan, apply)
 
 
@@ -130,6 +135,8 @@ def restore(cfg, rel, sha, apply=False):
     """Undo a delete: move the quarantined file back on the master and void the tombstone."""
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master, enabled=apply):
+        if apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _restore(master, rel, sha, apply)
 
 

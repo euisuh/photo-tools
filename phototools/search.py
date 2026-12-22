@@ -29,14 +29,21 @@ def scores(root, compare, load, batch):
                 yield -score, rel
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(parser):
     parser.add_argument("query")
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True, help="Local CLIP checkpoint directory")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--batch", type=int, default=16)
-    args = parser.parse_args(argv)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    arguments(parser)
+    return run(parser.parse_args(argv), parser)
+
+
+def run(args, parser):
     if not args.query.strip() or args.limit < 1 or not 1 <= args.batch <= MAX_BATCH:
         parser.error(f"query must be nonempty, limit positive and batch 1–{MAX_BATCH}")
     try:

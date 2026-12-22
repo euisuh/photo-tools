@@ -1,5 +1,4 @@
-"""Command line entry points. Only the ledger-* commands act on the master, and only with --apply:
-they quarantine (never unlink) files and write ledger rows. Everything else is read-only."""
+"""Command line interface for photo archives."""
 
 import argparse
 from html import escape
@@ -8,7 +7,8 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import subprocess
-from . import config, db, exif, geo, group, hashing, rules
+from . import config, db, exif, geo, group, hashing, ingest, regroup, rules, search, sync, verify
+from .metadata import atomic_output
 
 
 def report(connection, out, roots=()):
@@ -27,15 +27,22 @@ def report(connection, out, roots=()):
         country = ", ".join(sorted(entry["countries"])) or "?"
         items.append(f"<li>{escape(root)} / {escape(folder)}: {entry['count']} — suggested country: {escape(country)}</li>")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text('<!doctype html><html lang="en"><meta charset="utf-8"><title>Needs review</title>'
-                   '<h1>Needs review</h1><ul>' + "".join(items) + '</ul></html>', encoding="utf-8")
+    with atomic_output(out) as stream:
+        stream.write('<!doctype html><html lang="en"><meta charset="utf-8"><title>Needs review</title>'
+                   '<h1>Needs review</h1><ul>' + "".join(items) + '</ul></html>')
     return len(folders)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Read-only photo indexing and tag proposals")
+    parser = argparse.ArgumentParser(description="Manage and verify photo archives")
     parser.add_argument("--config", default="config.toml")
     commands = parser.add_subparsers(dest="command", required=True)
+    for module in (sync, ingest, regroup, verify, search):
+        name = module.__name__.rsplit(".", 1)[-1]
+        description = module.__doc__.splitlines()[0]
+        command = commands.add_parser(name, help=description, description=description)
+        module.arguments(command)
+        command.set_defaults(run=module.run, command_parser=command)
     for name in ("index", "dump", "tag", "group", "hash", "report"):
         command = commands.add_parser(name)
         command.add_argument("--root", default="master", help="Configured root name")
@@ -68,6 +75,8 @@ def main(argv=None):
     restore.add_argument("--sha256", required=True)
     restore.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
+    if hasattr(args, "run"):
+        return args.run(args, args.command_parser)
     try:
         cfg = config.load(args.config)
         if args.command == "rehome-root":
@@ -83,6 +92,8 @@ def main(argv=None):
             return 0
         if args.command == "orient-apply":
             from . import orient_fix
+            if args.apply:
+                db.require_current_roots(cfg)
             if args.undo:
                 return 1 if orient_fix.undo(cfg, args.apply) else 0
             if not args.decisions:
@@ -108,7 +119,7 @@ def main(argv=None):
                 if args.jsonl:
                     with Path(args.jsonl).open(encoding="utf-8") as stream:
                         records = [exif.normalize(json.loads(line), root) for line in stream]
-                print(db.index(connection, root, records, 2 if args.root == "euisuh" else 0))
+                print(db.index(connection, root, records, cfg.get("mtime_tolerance", {}).get(args.root, 0)))
             elif args.command == "hash":
                 print(hashing.fill(connection, root, cfg.get("hash", {}).get("chunk_mb", 8)))
             elif args.command == "tag":

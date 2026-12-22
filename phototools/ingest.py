@@ -14,8 +14,12 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from stat import S_ISREG
 import subprocess
 from . import config, db, exif
+from .metadata import directory_fd, writer_lock
+from .orient_fix import free_name
+from .union import move_exclusive
 from .sync import check_root, copy_new, digest, inventory, protected, target_path
 
 
@@ -27,6 +31,10 @@ def create_date(path):
     records = json.loads(result.stdout) if result.stdout.strip() else []
     date = exif.timestamp(records[0].get("CreateDate")) if records else None
     return date.replace(tzinfo=None) if date else None
+
+
+def file_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def same_file(a, b):
@@ -89,6 +97,28 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
             raise ValueError(f"Ingest source {source} overlaps photo volume {v}; refusing before any copy")
     for volume, name in mounted.items():
         config.require_approved(cfg, name, config.volume_id(volume))
+    with writer_lock(root, enabled=apply):
+        if apply:
+            config.require_approved(cfg, mounted[root], config.volume_id(root))
+        return _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg)
+
+
+def quarantine_stage(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Invalid staged file: {path}")
+    quarantine = path.parent.parent / "quarantine"
+    if quarantine.is_symlink():
+        raise ValueError(f"Symlinked quarantine: {quarantine}")
+    move_exclusive(path, free_name(quarantine, f"ingest_{path.name}"))
+
+
+def _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg):
+    stage = root / "_index" / "ingest_tmp"
+    if apply:
+        stage.mkdir(exist_ok=True)
+        with directory_fd(stage):
+            for leftover in stage.iterdir():
+                quarantine_stage(leftover)
     mounted_paths = {str(r) for r in mounted}
     database = config.safe_output(database, [source, root])
     if protected(database):
@@ -107,6 +137,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 legacy[sha].append((stored_root, rel))
         for path in files:
             try:
+                source_identity = file_identity(path.lstat())
                 sha = digest(path)
             except OSError as error:
                 errors.append(f"ERROR   {path}: unreadable ({error})")
@@ -116,7 +147,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 where, recopy, unverified = library_copy(rcon, sha, fresh, apply, path, mounted_paths, directories, legacy)
                 if where:
                     skips.append(f"SKIP    {path} == {where}")
-                    proven.append((path, sha, where))
+                    proven.append((path, sha, where, source_identity))
                     continue
                 if unverified and not recopy:  # known only on an unplugged drive: do not copy, do not delete
                     skips.append(f"SKIP    {path} == {unverified}  [UNVERIFIED: volume not mounted]")
@@ -129,6 +160,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
             folder = f"{date.year}/{date.year}-Q{(date.month - 1) // 3 + 1} Dump"
             name = config.nfc(path.name)  # original name kept; collisions get _2, _3
             rel, number, duplicate = f"{folder}/{name}", 1, None
+            staged = None
             while True:
                 dest = target_path(root, rel, directories)
                 if rel not in planned and dest.exists():
@@ -137,19 +169,24 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                         break
                 elif rel not in planned:
                     if apply:
+                        if staged is None:
+                            staged = stage / sha
+                            copy_new(path, staged)
+                            if digest(staged) != sha:
+                                raise OSError(f"Staged content changed: {path}")
                         try:
-                            copy_new(path, dest)
+                            move_exclusive(staged, dest, sha, allow_copy=False)
                         except FileExistsError:
                             continue  # appeared meanwhile: compare it on the next pass
                     break
                 number += 1
                 rel = f"{folder}/{Path(name).stem}_{number}{Path(name).suffix}"
             if duplicate:
+                if staged is not None:
+                    quarantine_stage(staged)
                 skips.append(f"SKIP    {path} == {duplicate}")
-                proven.append((path, sha, dest))
+                proven.append((path, sha, dest, source_identity))
                 continue
-            if apply and digest(dest) != sha:
-                raise OSError(f"Copied content changed: {rel}")
             if connection:
                 with connection:
                     connection.execute("INSERT INTO file(root,rel_nfc,size,mtime,sha256,taken_local) VALUES(?,?,?,?,?,?) "
@@ -161,7 +198,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
             if recopy:  # the library lost or changed a file: keep the source until someone looks
                 kept.append(f"KEPT    {path} (library copy was stale: {recopy})")
             else:
-                proven.append((path, sha, dest))
+                proven.append((path, sha, dest, source_identity))
             planned.add(rel)
             fresh[sha] = (rel, dest)
     finally:
@@ -179,7 +216,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
         for line in kept:
             print(line)
         left += len(kept)
-        for path, sha, lib in proven:
+        for path, sha, lib, source_identity in proven:
             if not apply:
                 print(f"WOULD DELETE {path}")
                 continue
@@ -192,6 +229,12 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 if why is None:
                     proof_root = next(parent for parent in Path(lib).resolve().parents if parent in mounted)
                     config.require_approved(cfg, mounted[proof_root], config.volume_id(proof_root))
+                    with directory_fd(path.parent) as parent:
+                        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                        if file_identity(current) != source_identity or not S_ISREG(current.st_mode):
+                            why = "source changed"
+                        else:
+                            os.unlink(path.name, dir_fd=parent)
             except StopIteration:
                 why = "library copy is outside approved volumes"
             except (OSError, ValueError) as error:
@@ -200,7 +243,6 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 print(f"KEPT    {path} ({why})")
                 left += 1
                 continue
-            os.unlink(path)  # proven: an equal copy was re-hashed in the library just now
             deleted.append(path)
             print(f"DELETED {path}")
         dirs = {d for p in deleted for d in p.parents if d != source and d.is_relative_to(source)}
@@ -216,16 +258,24 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
     return 1 if left else 0
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def arguments(parser):
     parser.add_argument("source", type=Path)
     parser.add_argument("--root", default="master")
-    parser.add_argument("--config", default="config.toml")
+    parser.add_argument("--config", default=argparse.SUPPRESS)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--no-exif", action="store_true")
     parser.add_argument("--delete-source", action="store_true",
                         help="with --apply: delete source files proven to be in the library (re-hashed)")
-    args = parser.parse_args(argv)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(config="config.toml")
+    arguments(parser)
+    return run(parser.parse_args(argv), parser)
+
+
+def run(args, parser):
     try:
         cfg = config.load(args.config)
         db.require_current_roots(cfg)

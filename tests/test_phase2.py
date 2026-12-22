@@ -264,8 +264,9 @@ class Phase2Tests(unittest.TestCase):
         for path in paths:
             text = path.read_text()
             if path.name == 'ingest.py':  # the one proven-safe source deletion (opt-in flag)
-                self.assertEqual(text.count('os.' + 'un' + 'link(path)'), 1)
-                text = text.replace('os.' + 'un' + 'link(path)', '').replace('--' + 'delete-source', '').replace('delete_source', '')
+                source_removal = 'os.' + 'un' + 'link(path.name, dir_fd=parent)'
+                self.assertEqual(text.count(source_removal), 1)
+                text = text.replace(source_removal, '').replace('--' + 'delete-source', '').replace('delete_source', '')
             for term in banned:
                 self.assertNotIn(term, text, str(path))
 

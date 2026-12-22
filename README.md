@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/euisuh/photo-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/euisuh/photo-tools/actions/workflows/ci.yml)
 
-Command-line tools I use to keep a personal photo library on three external drives in sync and roughly organized. Python standard library only; `exiftool` is needed for EXIF reading.
+Command-line tools I use to keep a personal photo library on three external drives in sync and roughly organized. Core commands use the Python standard library. EXIF reading uses `exiftool`.
 
 It is built around my own library, so read the [Status](#status-and-known-issues) section before you try it on yours.
 
@@ -25,13 +25,29 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 
 ## Install
 
+Install the CLI with Python 3.11 or newer.
+
 ```sh
-git clone https://github.com/euisuh/photo-tools.git
-cd photo-tools
-python3 -m unittest discover -v     # Temp dirs only
+pipx install 'git+https://github.com/euisuh/photo-tools.git'
+phototools --help
 ```
 
-Requirements: Python 3.11 or newer (tested here on 3.14 on macOS), and `exiftool` on the PATH for EXIF reading and orientation edits. No pip packages. Optionally a GeoNames `cities15000.txt` for GPS-to-place lookup; nothing downloads it for you (set the path in `config.toml`).
+Copy [config.toml](config.toml) and [places.csv](places.csv) into a local settings
+folder. Run `phototools --config /path/to/config.toml sync --union` to preview
+sync. Relative paths in the config start at its directory. The `python3 -m phototools`
+entry point and standalone modules still work from a checkout. Install `exiftool`
+for EXIF reading and orientation edits. To enable offline CLIP search, install
+the `search` extra with
+`pipx install 'photo-tools[search] @ git+https://github.com/euisuh/photo-tools.git'`.
+
+To develop from a checkout, run these gates from the repository root.
+
+```sh
+python3 -m unittest discover -v
+python3 fixtures/preservation/run.py
+python3 -m fixtures.preservation.faults
+python3 -m pip wheel --no-deps --wheel-dir /tmp/photo-tools-wheels .
+```
 
 ## Quickstart: a dry run on throwaway folders
 
@@ -65,13 +81,20 @@ python3 -m phototools.sync --config "$D"/config.toml --union --apply
 
 `--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
 
-With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync and ingest require approved name and UUID pairs, including on dry runs. Ingest checks all discovered photo drives and rechecks the proof drive before removing a card file with `--delete-source`. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
+With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync and ingest require approved name and UUID pairs, including on dry runs. Regroup, ledger and orientation writers check approval before changing the archive. Ingest checks all discovered photo drives and rechecks the proof drive before removing a card file with `--delete-source`. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
+
+The authority volume is named `master`. Add any number of backups by listing
+their names and UUIDs in `[approved_volumes]`. Keep each name and UUID stable.
+The ledger adds acknowledgement columns for configured drives and preserves
+existing columns. Legacy `--to` refuses drives with union metadata or backup-origin
+ledger entries. Use `phototools sync --union --volumes master,<backup>`.
 
 ## Safety
 
 Checked against the code and tests:
 
-- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata. Sync, regroup, ledger, and orientation writers share a per-drive lock. Metadata updates use exclusive temporary files and refuse hard-linked destinations.
+- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata. Ingest, sync, regroup, ledger, and orientation writers share a per-drive lock. Metadata updates use exclusive temporary files and refuse hard-linked destinations.
+- Ingest verifies each copy under `_index/ingest_tmp/` before publishing it. A retry moves staging leftovers to `_index/quarantine/`. Publication requires hard links or macOS exclusive rename support on the target filesystem.
 - Library media is never overwritten. Copies reserve the destination exclusively; if a different file already sits at the path, the incoming copy gets a distinct name (`name__from-<drive>-<sha8>.ext`) and both are kept. Moves refuse to replace an existing path.
 - Library media is never unlinked. The `os.unlink` calls that remain are: the old name after a verified move (the new name was re-hashed first), and ingest `--delete-source`, which removes a card file only after its copy, or an identical library file, was re-hashed. Deleting and replacing go to `_index/quarantine/`.
 - A file deleted by hand on one drive comes back on the next union sync. Deleting on purpose goes through `ledger-delete`, which needs a plan file and a keeper copy with a different file identity.
@@ -120,13 +143,11 @@ See the [fixture format and adapter contract](fixtures/preservation/README.md).
 
 ## Status and known issues
 
-This is a personal tool that works on my library. It is not packaged, versioned or tested on other setups.
-
-- Built for three named drives: `master` (APFS, the index authority), `t7` and `euisuh` (exFAT). Those names are fixed in the code, `euisuh` being my username. More or differently named drives need code changes.
+The default settings come from my three-drive library. The test suite uses temporary archives.
 - Tested only on macOS. The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
 - The place table `places.csv`, the group folder suffix `그룹`, the `KakaoTalk` filename handling and the orientation review page are Korean-oriented. The thresholds in `config.toml` are tuned to my photo habits.
 - Use `python3 -m phototools orient-review` and `python3 -m phototools orient-apply` for orientation edits.
-- The paths in `config.toml` assume `~/Documents/photo-tools`. Change `[paths]` if you put it elsewhere.
+- Set `[mtime_tolerance]` per volume if indexing a filesystem such as exFAT that needs a two-second tolerance.
 - Tests may emit unclosed SQLite connection warnings. The orientation export regression runs when Node.js is on PATH.
 - No lint or type checking is configured.
 

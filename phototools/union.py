@@ -21,20 +21,21 @@ after every action succeeded. A planned file that cannot be placed is listed and
 
 from contextlib import ExitStack
 import csv
+import ctypes
 import html
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 import threading
 import time
 from . import config
 from .config import guarded
 from .metadata import atomic_output, copy_metadata, metadata_open, writer_lock
-from .regroup import BACKUPS, IDX, FILES, now, rd, record_moves, wr
+from .regroup import IDX, FILES, LEGACY_CELLS, now, rd, record_moves, wr
 from .sync import check_root, copy_new, digest, inventory, target_path
 
-CELLS = ("master",) + BACKUPS
 RANK = {"done": 3, "absent": 2, "conflict": 1}
 COPY_NAME = re.compile(r"^(.+)__from-([^/]+?)-([0-9a-f]{8})(?:-\d+)?$")
 BAD_NAME = re.compile(r'[\x00-\x1f"*:<>?\\|]|[. ]$')  # exFAT refuses these
@@ -62,7 +63,7 @@ def bad_name(rel):
     return any(BAD_NAME.search(part) for part in PurePosixPath(rel).parts)
 
 
-def move_exclusive(old, new, sha=None, on_open=None):
+def move_exclusive(old, new, sha=None, on_open=None, *, allow_copy=True):
     """Move that can never replace `new`: a hard link fails if `new` exists; where links are
     unsupported (exFAT) an exclusive `xb` copy is made instead. The source goes only after
     the destination is proven to hold its bytes."""
@@ -73,6 +74,15 @@ def move_exclusive(old, new, sha=None, on_open=None):
     except FileExistsError:
         raise
     except OSError:
+        if not allow_copy:
+            if sys.platform != "darwin":
+                raise
+            # macOS can publish on volumes without hard links via an exclusive rename.
+            rename = ctypes.CDLL(None, use_errno=True).renamex_np
+            if rename(os.fsencode(old), os.fsencode(new), 0x4):  # RENAME_EXCL
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), new)
+            return
         copy_new(old, new, on_open)  # FileExistsError if new appeared
     finish_move(old, new, sha)
 
@@ -194,9 +204,10 @@ def scan(name, root, cache_path, skip, tick, rehash=False):
     return {"prev": prev, "stats": stats}
 
 
-def merge_ledgers(copies):
+def merge_ledgers(copies, volumes=()):
     """Union of rows by (origin, seq); cells merged done > absent > conflict > ''.
     A row whose content differs between copies keeps the origin volume's (else the longest ledger's)."""
+    cells = set(LEGACY_CELLS).union(volumes)
     sizes = {v: len(rows) for v, rows in copies}
     by_key, notes = {}, []
     for v, rows in copies:
@@ -211,8 +222,8 @@ def merge_ledgers(copies):
             if sig(r) != sig(row):
                 notes.append(f"ledger row {key[0]}:{key[1]} differs on {v}; kept {got[0][0]}'s copy")
                 continue
-            for c in CELLS:
-                if RANK.get(r[c], 0) > RANK.get(row[c], 0):
+            for c in cells:
+                if RANK.get(r.get(c), 0) > RANK.get(row.get(c), 0):
                     row[c] = r[c]
         merged.append(row)
     merged.sort(key=lambda r: (r["ts"], r["origin"], int(r["seq"])))
@@ -245,7 +256,7 @@ def detect(name, scanned, ledger, ts):
             continue
         seq += 1
         row = {"seq": seq, "ts": ts, "origin": name, "op": "move", "old_rel": old, "new_rel": rel,
-               "sha256": cur[rel], "size": stats[rel][0], **{c: "" for c in CELLS}, name: "done"}
+               "sha256": cur[rel], "size": stats[rel][0], name: "done"}
         ledger.append(row)
         latest[cur[rel]] = row
     lost = sorted(r for rels in pool.values() for r in rels)
@@ -287,11 +298,11 @@ def replay(vols, views, ledger, out):
             continue
         sha = r["sha256"]
         for v in vols:
-            if v == r["origin"] or r[v]:
+            if v == r["origin"] or r.get(v) in ("done", "absent"):
                 continue
             view = views[v]
             # Same sha moved differently by two volumes: master wins, else the earliest.
-            beaten = any(x is not r and x["origin"] != v and not x[v] and rank(x) < rank(r)
+            beaten = any(x is not r and x["origin"] != v and x.get(v) not in ("done", "absent") and rank(x) < rank(r)
                          for x in rivals[(sha, fold(r["old_rel"]))])
             o, n = view.held.get(fold(r["old_rel"])), view.held.get(fold(r["new_rel"]))
             if n and n[1] == sha:
@@ -411,7 +422,7 @@ def plan_retires(views, retire, ledger, out, dead):
 
 
 def plan_copies(vols, views, ledger, out, dead=()):
-    excluded = {(v, fold(r["new_rel"]), r["sha256"]) for r in ledger if r["op"] == "move" for v in vols if r[v] == "conflict"}
+    excluded = {(v, fold(r["new_rel"]), r["sha256"]) for r in ledger if r["op"] == "move" for v in vols if r.get(v) == "conflict"}
     placements = {}
     for v in vols:
         for rel, sha, size, *_ in views[v].held.values():
@@ -690,7 +701,7 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
         if not p.is_file() or p.stat().st_size != a["size"]:
             raise OSError(f"post-apply check failed on {a['vol']}: {a['rel']}")
     for v in vols:
-        wr(roots[v], "ledger", ledger)
+        wr(roots[v], "ledger", ledger, cfg.get("approved_volumes", {}))
     if "master" in vols:
         master = roots["master"]
         moves = found["master"]["moves"] + [(a["src_rel"], a["rel"]) for a in done
@@ -815,7 +826,8 @@ def run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, h
         raise ValueError(f"union needs at least two reachable volumes, have: {', '.join(vols) or 'none'}")
 
     ts = now()
-    ledger, notes = merge_ledgers([(v, rd(roots[v], "ledger")) for v in vols])
+    volumes = cfg.get("approved_volumes", {})
+    ledger, notes = merge_ledgers([(v, rd(roots[v], "ledger", volumes)) for v in vols], volumes)
     out["notes"] += notes
     found = {}
     for v in vols:

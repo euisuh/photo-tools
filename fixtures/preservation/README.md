@@ -25,7 +25,10 @@ python3 -m fixtures.preservation.faults move-before-unlink
 
 `partial-copy` exits the writer after the journal owns a four-byte partial
 file. `move-before-unlink` exits after creating the second name and before
-removing the first. The runner waits for the child to exit, verifies the
+removing the first. `ingest-partial` interrupts a staged card copy, runs union
+before ingest recovery, then checks quarantine and full publication.
+`ledger-commit` sweeps all eight CSV write positions during a two-drive move
+commit, using a fresh archive for each position. The runner waits for the child to exit, verifies the
 interrupted layout and clears the stale writer locks in its temporary archive.
 It then checks recovered paths and bytes on both drives and verifies that a
 second apply has no work. Times include Python startup and the full apply

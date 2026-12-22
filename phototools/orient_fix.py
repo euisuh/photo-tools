@@ -22,7 +22,7 @@ import unicodedata
 
 from . import config
 from .ledger import HEX, add_row
-from .metadata import metadata_open, writer_lock
+from .metadata import atomic_output, metadata_open, writer_lock
 from .regroup import FILES, IDX, now, rd, wr
 from .sync import check_root, digest, target_path
 from .union import fold, move_exclusive, quarantine, state_row
@@ -140,7 +140,8 @@ def review(cfg, orient_dir=DEFAULT_ORIENT, out=DEFAULT_OUT, lo=0.5, hi=0.9, befo
     out = config.safe_output(out, cfg["roots"].values())
     out.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(tiles, ensure_ascii=False).replace("</", "<\\/")
-    out.write_text(PAGE.replace("__DATA__", data).replace("__PAGE__", str(page)), encoding="utf-8")
+    with atomic_output(out) as stream:
+        stream.write(PAGE.replace("__DATA__", data).replace("__PAGE__", str(page)))
     print(f"orient-review: {len(tiles)} tiles in {time.time() - t0:.0f}s -> {out}")
     return len(tiles)
 
@@ -437,6 +438,8 @@ def edit_one(cfg, master, row):
 
 def recover(cfg, master, do_apply=False):
     with writer_lock(master, enabled=do_apply):
+        if do_apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _recover(cfg, master, do_apply)
 
 
@@ -536,6 +539,8 @@ def apply(cfg, decisions, do_apply=False):
     for e in errors:
         print(f"SKIP    {e}")
     with writer_lock(master, enabled=do_apply):
+        if do_apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         _, bad = _recover(cfg, master, do_apply)
         jr = final(journal_rows(master))
         undone = {(fold(r["path"]), r["old_sha256"]) for r in jr.values() if r["status"] == "undone"}
@@ -566,6 +571,8 @@ def undo(cfg, do_apply=False):
     master = check_root(cfg["roots"]["master"])
     n = bad = 0
     with writer_lock(master, enabled=do_apply):
+        if do_apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         for (_, old), r in final(journal_rows(master)).items():
             if r["status"] not in ACTIVE + UNDO_STATES:
                 continue

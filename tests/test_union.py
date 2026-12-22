@@ -197,6 +197,41 @@ class Union(unittest.TestCase):
         self.assertEqual(self.ledger("master"), [])
 
     # 1
+    def test_legacy_sync_refuses_after_partial_union(self):
+        original, moved = "trip/a.jpg", "album/a.jpg"
+        vols = list(self.r)
+        self.put("master", original, A)
+        self.run_union(vols)
+        self.mv("t7", original, moved)
+        self.run_union(["t7", "euisuh"])
+        ledger_before = (self.r["t7"] / "_index/changes.csv").read_bytes()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+            cli.main(["sync", "--config", self.conf(), "--to", "t7", "--apply"])
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn("--union --volumes master,t7", err.getvalue())
+        self.assertEqual((self.r["t7"] / "_index/changes.csv").read_bytes(), ledger_before)
+        self.run_union(vols)
+        for name in vols:
+            self.assertEqual(self.tree(name), {moved: sha(A)})
+
+    def test_custom_drive_replays_moves_and_persists_acknowledgements(self):
+        name = "offsite archive"
+        root = self.base / "offsite" / "98_photo"
+        (root / "_index").mkdir(parents=True)
+        (root / "_index/VOLUME_ID").write_text(f"name={name}\nuuid=custom-uuid\n")
+        self.cfg["roots"][name] = self.r[name] = root
+        self.cfg["approved_volumes"][name] = "custom-uuid"
+        self.put("master", "a.jpg", A)
+        self.run_union(["master", "t7", name])
+        self.mv(name, "a.jpg", "b.jpg")
+        self.run_union(["master", name])
+        self.run_union(["t7", name])
+        self.assertEqual(self.tree("t7"), {"b.jpg": sha(A)})
+        self.assertEqual(self.ledger("t7")[0][name], "done")
+        self.assertEqual(self.ledger("t7")[0]["master"], "done")
+        self.assertEqual(self.ledger("t7")[0]["t7"], "done")
+
     def test_01_new_on_t7_and_master_reach_every_volume(self):
         self.put("t7", "2025/2025-Q1 Dump/a.jpg", A)
         self.put("master", "2025/2025-Q1 Dump/b.jpg", B)
@@ -580,10 +615,10 @@ class Union(unittest.TestCase):
         self.mv("master", "Dump/a.jpg", "trip/a.jpg")
         real = union.wr
 
-        def crash_on_state(root, key, rows):
+        def crash_on_state(root, key, rows, *args):
             if key == "state":
                 raise OSError("power loss")
-            return real(root, key, rows)
+            return real(root, key, rows, *args)
 
         with patch.object(union, "wr", crash_on_state), self.assertRaises(OSError):
             self.run_union(["master", "t7"])
@@ -869,6 +904,8 @@ class Union(unittest.TestCase):
             self.assertEqual(self.quarantined(v), [])
         self.assertEqual(self.ledger("t7")[0]["t7"], "conflict")  # (the origin's own cell always reads done)
         self.assertEqual(len(res["move_conflicts"]), 2)
+        code, _ = self.run_cli("sync", "--union", "--volumes", "master,t7")
+        self.assertEqual(code, 1)
         self.put("master", "d/p1.jpg", A)  # keeper appears: the conflict is retried, not sticky
         self.run_union(["master", "t7"])
         self.assertEqual(self.tree("t7"), {"d/p1.jpg": sha(A)})

@@ -67,6 +67,15 @@ class Volumes(unittest.TestCase):
     def union(self, *extra):
         return self.call(sync.main, "--union", "--apply", "--timeout", "5", *extra)
 
+    def test_same_mount_path_with_different_uuid_is_refused(self):
+        root = self.root("master")
+        self.put("master", "a.jpg", A)
+        self.assertEqual(self.call(cli.main, "index")[0], 0)
+        (root / "_index/VOLUME_ID").write_text("name=master\nuuid=replacement\n")
+        code, output = self.call(cli.main, "index")
+        self.assertEqual(code, 1)
+        self.assertIn("mounted drive uuid is replacement", output)
+
     # B: renames
     def test_drive_renames_between_runs(self):
         self.put("t7", "2025/a.jpg", A)

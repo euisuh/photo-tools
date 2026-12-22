@@ -70,7 +70,7 @@ Order for a new batch: import or add, union sync, index refresh on the master, o
 | --- | --- |
 | Union sync, dry run | `sh scripts/sync.sh --union [--volumes master,t7,euisuh] [--timeout 60] [--rehash]` |
 | Union sync, apply | same, plus `--apply` |
-| Legacy one-way copy | `sh scripts/sync.sh --from master --to t7` (still works; never copies into master) |
+| Legacy one-way copy | `sh scripts/sync.sh --from master --to t7` (volumes without union state or backup-origin ledger rows only) |
 | Detect renames/moves on the master | `sh scripts/regroup.sh detect --apply` |
 | Status of pending moves | `sh scripts/regroup.sh status` |
 | Undo a grouping | `sh scripts/regroup.sh undo --from-seq N --apply` |
@@ -100,7 +100,7 @@ Order for a new batch: import or add, union sync, index refresh on the master, o
 - photos.db stores the master's absolute mount path. After a drive rename every db-using command refuses with a `rehome-root` message instead of re-indexing under the new path; run it.
 - euisuh: a hang is skipped after `--timeout` seconds with "skip euisuh: no response". Do not retry in a loop; tell the user.
 - A drive that is not plugged in is simply not part of that run. Files only on it appear on the others at its next union run.
-- `conflict:` lines and "changed during sync" listings need the user. The run exits nonzero.
+- Union exits nonzero for unresolved ledger conflicts and files it cannot place. Inspect the report for those issues and any path conflicts preserved as separate copies.
 - A file removed by hand on one drive is still copied back from another. Deletions propagate only as ledger tombstones (`ledger-delete`).
 - Old tool copies (`_index/photo-tools/` on a drive, see its `VERSION`) crash writing a ledger that has `new_sha256`/`reason` data, i.e. after the first `ledger-delete`/`ledger-replace` row. Update every drive's tool copy before the first `--apply`. This version keeps unknown ledger columns when it rewrites a ledger; old copies do not, so refreshing them is mandatory, not optional. Ledgers without such rows stay in the old format.
 - A delete tombstone stays active until `ledger-restore`. A confirmed replacement can make an earlier version from the same origin current again. Union refuses unresolved replacement cycles. Ingest does not read the ledger yet, so a card holding a replaced file's old bytes is ingested as new.

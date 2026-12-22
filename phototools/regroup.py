@@ -33,7 +33,7 @@ FILES = {
 DUMP = re.compile(r"(^|/)\d{4}-Q\d( Pa)? Dump/")
 SKIP = re.compile(r"kakao|카카오", re.I)
 NAME = re.compile(r"^(\d{4})(\d\d)(\d\d)_\d{6}__")
-BACKUPS = ("euisuh", "t7")
+LEGACY_CELLS = ("master", "euisuh", "t7")
 
 
 def move_exclusive(old, new, sha=None):
@@ -45,7 +45,7 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def rd(root, key):
+def rd(root, key, volumes=()):
     path = root / IDX / FILES[key][0]
     try:
         with metadata_open(path, "r", newline="") as f:
@@ -56,19 +56,20 @@ def rd(root, key):
         for r in rows:
             r["origin"] = r.get("origin") or "master"
             r["new_sha256"], r["reason"] = r.get("new_sha256") or "", r.get("reason") or ""
-            for c in ("master",) + BACKUPS:
+            for c in (*LEGACY_CELLS, *volumes):
                 r[c] = r.get(c) or ""
             if r["origin"] in r:
                 r[r["origin"]] = "done"
     return rows
 
 
-def wr(root, key, rows):
+def wr(root, key, rows, volumes=()):
     name, head = FILES[key]
     path = root / IDX / name
     if key == "ledger" and not any(r.get("new_sha256") or r.get("reason") for r in rows):
         head = head[:-2]  # no delete/replace data yet: keep the old header so old tool copies still work
-    head = head + [k for k in dict.fromkeys(k for r in rows for k in r) if k not in head and k not in FILES[key][1]]
+    extra = dict.fromkeys([*volumes, *(k for r in rows for k in r)])
+    head = head + [k for k in extra if k not in FILES[key][1]]
     with atomic_output(path, newline="") as f:  # columns this tool does not know are preserved
         w = csv.DictWriter(f, head, extrasaction="ignore")  # trimmed new_sha256/reason are empty
         w.writeheader()
@@ -83,6 +84,7 @@ def stat_row(path):
 def init_state(cfg, force=False):
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master):
+        config.require_approved(cfg, "master", config.volume_id(master))
         return _init_state(cfg, master, force)
 
 
@@ -108,6 +110,8 @@ def _init_state(cfg, master, force):
 def detect(cfg, apply=True):
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master, enabled=apply):
+        if apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _detect(cfg, master, apply)
 
 
@@ -141,12 +145,13 @@ def _detect(cfg, master, apply):
     if not apply:
         return
     ts = now()
-    ledger = rd(master, "ledger")
+    volumes = cfg.get("approved_volumes", {})
+    ledger = rd(master, "ledger", volumes)
     seq = max([int(r["seq"]) for r in ledger if r["origin"] == "master"] + [0])
     for old, rel in moves:
         seq += 1
         ledger.append({"seq": seq, "ts": ts, "origin": "master", "op": "move", "old_rel": old, "new_rel": rel,
-                       "sha256": sha[rel], "size": cur[rel].stat().st_size, "master": "done", "euisuh": "", "t7": ""})
+                       "sha256": sha[rel], "size": cur[rel].stat().st_size, "master": "done"})
     pending = rd(master, "pending") + [{"ts": ts, "op": "new", "rel": r, "sha256": sha[r]} for r in fresh] \
         + [{"ts": ts, "op": "modified", "rel": r, "sha256": sha[r]} for r in mod]
     deleted = rd(master, "deleted") + [{"ts": ts, "rel": r, "sha256": state[r]["sha256"]} for r in lost]
@@ -159,7 +164,7 @@ def _detect(cfg, master, apply):
         state[rel] = {"rel": rel, "size": size, "mtime": mtime, "sha256": sha[rel]}
     groups = rd(master, "groups")
     record_moves(cfg, master, moves, groups)
-    wr(master, "ledger", ledger)
+    wr(master, "ledger", ledger, volumes)
     wr(master, "pending", pending)
     wr(master, "deleted", deleted)
     wr(master, "groups", groups)
@@ -175,10 +180,21 @@ def record_moves(cfg, master, moves, groups):
                 g["folder"], g["state"] = b, "adopted"
     if moves and Path(cfg["paths"]["index_db"]).exists():
         con = sqlite3.connect(cfg["paths"]["index_db"])
-        for old, rel in moves:
-            con.execute("UPDATE file SET rel_nfc=? WHERE root=? AND rel_nfc=?", (rel, str(master), old))
-        con.commit()
-        con.close()
+        try:
+            has_tags = con.execute("SELECT 1 FROM sqlite_master WHERE name='tag'").fetchone()
+            with con:
+                for old, rel in moves:
+                    if old == rel:
+                        continue
+                    params = (str(master), rel, str(master), old)
+                    stale = ("SELECT id FROM file WHERE root=? AND rel_nfc=? "
+                             "AND EXISTS (SELECT 1 FROM file WHERE root=? AND rel_nfc=?)")
+                    if has_tags:
+                        con.execute(f"DELETE FROM tag WHERE file_id IN ({stale})", params)
+                    con.execute(f"DELETE FROM file WHERE id IN ({stale})", params)
+                    con.execute("UPDATE file SET rel_nfc=? WHERE root=? AND rel_nfc=?", (rel, str(master), old))
+        finally:
+            con.close()
 
 
 def pre2010_time(base, cutoff):
@@ -251,6 +267,8 @@ def name_for(c, taken):
 def plan(cfg, apply=False):
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master, enabled=apply):
+        if apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _plan(cfg, master, apply)
 
 
@@ -286,29 +304,41 @@ def _plan(cfg, master, apply):
         wr(master, "groups", groups)
         _detect(cfg, master, True)
     else:
-        out = Path(cfg["paths"]["index_db"]).parent.parent / "reports" / "regroup_plan.html"
+        out = config.safe_output(Path(cfg["paths"]["index_db"]).parent.parent / "reports" / "regroup_plan.html",
+                                 cfg["roots"].values())
         out.parent.mkdir(exist_ok=True)
         rows = "".join(f"<tr><td>{html.escape(f)}</td><td>{len(c)}</td><td>{c[0]['taken_utc'][:16]}</td>"
                        f"<td>{c[-1]['taken_utc'][:16]}</td></tr>" for f, c in items)
-        out.write_text('<!doctype html><meta charset="utf-8"><title>Regroup plan</title>'
+        with atomic_output(out) as stream:
+            stream.write('<!doctype html><meta charset="utf-8"><title>Regroup plan</title>'
                        f'<h1>{len(items)} groups, {total} files</h1><table border=1 cellpadding=4>'
-                       f'<tr><th>folder<th>files<th>first<th>last</tr>{rows}</table>', encoding="utf-8")
+                       f'<tr><th>folder<th>files<th>first<th>last</tr>{rows}</table>')
         print(f"review page: {out}")
 
 
 def replay(cfg, name, apply=False):
+    if name == "master":
+        raise ValueError("Replay destination must be a backup volume")
     master = check_root(cfg["roots"]["master"])
     try:
         tgt = check_root(cfg["roots"][name])
     except (KeyError, ValueError):
         print(f"replay {name}: not connected")
         return
+    if master == tgt or master.is_relative_to(tgt) or tgt.is_relative_to(master):
+        raise ValueError("Replay roots must not overlap")
     with writer_lock(master, tgt, enabled=apply):
-        return _replay(master, tgt, name, apply)
+        for volume, root in (("master", master), (name, tgt)):
+            config.require_approved(cfg, volume, config.volume_id(root))
+        return _replay(master, tgt, name, apply, cfg.get("approved_volumes", {}))
 
 
-def _replay(master, tgt, name, apply):
-    ledger = rd(master, "ledger")
+def _replay(master, tgt, name, apply, volumes):
+    from .union import merge_ledgers
+    ledger, notes = merge_ledgers([(v, rd(root, "ledger", volumes))
+                                   for v, root in (("master", master), (name, tgt))], volumes)
+    for note in notes:
+        print(f"note: {note}")
     moved = absent = conflict = 0
     for r in ledger:
         if r["op"] != "move" or r[name] or r["origin"] == name:
@@ -347,18 +377,19 @@ def _replay(master, tgt, name, apply):
             conflict += 1
     print(f"replay {name}: {'moved' if apply else 'would move'} {moved}, absent {absent}, conflict {conflict}")
     if apply:
-        wr(master, "ledger", ledger)
-        for k in ("ledger", "groups"):
-            f = master / IDX / FILES[k][0]
-            if f.exists():
-                copy_metadata(f, tgt / IDX / f.name)
+        wr(master, "ledger", ledger, volumes)
+        wr(tgt, "ledger", ledger, volumes)
+        f = master / IDX / FILES["groups"][0]
+        if f.exists():
+            copy_metadata(f, tgt / IDX / f.name)
+    return int(conflict > 0)
 
 
 def status(cfg):
     master = check_root(cfg["roots"]["master"])
     ledger = rd(master, "ledger")
-    for n in ("master",) + BACKUPS:
-        print(f"{n}: {sum(1 for r in ledger if r['op'] == 'move' and not r[n])} moves pending")
+    for n in cfg.get("approved_volumes", {}):
+        print(f"{n}: {sum(1 for r in ledger if r['op'] == 'move' and not r.get(n))} moves pending")
     print(f"pending index: {len(rd(master, 'pending'))}; gone seen: {len(rd(master, 'deleted'))}")
     g = rd(master, "groups")
     print(f"groups: {len(g)} ({sum(1 for x in g if x['state'] == 'adopted')} adopted by you)")
@@ -367,6 +398,8 @@ def status(cfg):
 def undo(cfg, from_seq, apply=False):
     master = check_root(cfg["roots"]["master"])
     with writer_lock(master, enabled=apply):
+        if apply:
+            config.require_approved(cfg, "master", config.volume_id(master))
         return _undo(cfg, master, from_seq, apply)
 
 
@@ -389,15 +422,23 @@ def _undo(cfg, master, from_seq, apply):
     return int(conflicts > 0)
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", default="config.toml")
+def arguments(p):
+    p.add_argument("--config", default=argparse.SUPPRESS)
     p.add_argument("command", choices=("init", "detect", "plan", "apply", "replay", "status", "mark-indexed", "undo"))
-    p.add_argument("--to", choices=BACKUPS)
+    p.add_argument("--to", help="Approved backup volume")
     p.add_argument("--from-seq", type=int)
     p.add_argument("--apply", action="store_true", help="write (detect/replay/undo; `apply` command implies it)")
     p.add_argument("--force", action="store_true")
-    a = p.parse_args(argv)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.set_defaults(config="config.toml")
+    arguments(p)
+    return run(p.parse_args(argv), p)
+
+
+def run(a, p):
     try:
         cfg = config.load(a.config)
         db.require_current_roots(cfg)
@@ -411,15 +452,15 @@ def main(argv=None):
             plan(cfg, True)
         elif a.command == "replay":
             name = a.to or p.error("--to required")
-            for volume in ("master", name):
-                if volume in cfg["roots"]:
-                    config.require_approved(cfg, volume, config.volume_id(cfg["roots"][volume]))
-            replay(cfg, name, a.apply)
+            if name == "master":
+                p.error("--to needs a backup volume")
+            return replay(cfg, name, a.apply)
         elif a.command == "status":
             status(cfg)
         elif a.command == "mark-indexed":
             master = check_root(cfg["roots"]["master"])
             with writer_lock(master):
+                config.require_approved(cfg, "master", config.volume_id(master))
                 wr(master, "pending", [])
         elif a.command == "undo":
             return undo(cfg, a.from_seq or p.error("--from-seq required"), a.apply)

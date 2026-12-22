@@ -82,6 +82,11 @@ def volume_id(root):
 
 
 def require_approved(cfg, name, ident):
+    if (not name or any(c in name for c in '/\\,:*?"<>|') or name != name.strip()
+            or any(ord(c) < 32 for c in name)
+            or name in {"seq", "ts", "origin", "op", "old_rel", "new_rel", "sha256", "size",
+                        "new_sha256", "reason"}):
+        raise ValueError(f"Invalid ledger volume name: {name!r}")
     if ident["name"] != name or cfg.get("approved_volumes", {}).get(name) != ident["uuid"]:
         raise ValueError(f"Volume {name!r} has an unapproved identity. Check its name and UUID against [approved_volumes].")
 

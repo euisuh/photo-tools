@@ -45,8 +45,8 @@ commands from this directory; no Python dependencies to install.
   paths and path traversal, including stale database entries.
 - All relative-path keys are NFC-normalized. Actual decomposed filenames remain
   unchanged. NFC collisions are errors, never silently combined.
-- `euisuh` is exFAT: compare mtimes within two seconds. The CLI enables this
-  tolerance only for that configured root; other roots require equal integer mtimes.
+- Set the volume's `[mtime_tolerance]` value to `2` for exFAT indexing.
+  The default is exact integer-mtime comparison.
 - GPS wins over folder hints, then same-folder GPS neighbours within the configured
   time window. GPS/folder disagreements and absent locations need review. Never
   default to Korea. Tags are lowercase ASCII namespace slugs.
@@ -57,7 +57,7 @@ commands from this directory; no Python dependencies to install.
 ## Configure
 
 Add trusted drive names and UUIDs to `[approved_volumes]` before running sync.
-`[roots]` entries are optional discovery hints for `master`, `euisuh`, and `t7`. `[paths]` controls the DB, seed CSV,
+`[roots]` entries are optional discovery hints keyed by approved volume name. `[paths]` controls the DB, seed CSV,
 and an already available GeoNames file. Relative artifact/data paths resolve
 against the TOML's directory; `~` expands. Default DB is
 `~/Documents/photo-tools/index/photos.db`. No command downloads GeoNames.
@@ -153,7 +153,7 @@ skipped. Similarity scores rank photos for the given query.
 All dry-run by default; `--apply` writes. Never delete or overwrite, no `rsync --delete`; skip `*.sparsebundle`, `*.h265`, `_index`, `._*`, `.DS_Store`.
 
 - `scripts/ingest.sh SRC --root master [--apply]` copies new media into `ROOT/YYYY/YYYY-Qn Dump/` under the original name, skipping hashes already indexed.
-- `scripts/sync.sh --from master --to euisuh|t7 [--apply]` copies missing files only; conflicts and extras are reported, never touched. For t7 the sparsebundle is skipped.
+- `phototools sync --to BACKUP [--apply]` is the legacy copy-missing workflow. It refuses volumes with union state or backup-origin ledger entries. Use `phototools sync --union --volumes master,BACKUP` for those volumes. For t7 the sparsebundle is skipped.
 - `scripts/sync.sh --union [--rehash] [--apply]` synchronizes approved drives. Union writes one plan per drive and journals file creation incrementally. `--rehash` bypasses the hash cache for filesystems with coarse timestamps.
 - `scripts/verify_monthly.sh` compares the three drives and hash-samples files. It exits nonzero on a missing baseline file, size mismatch, or sampled hash mismatch. Timestamp differences are informational. HTML report in `reports/`.
 - `scripts/enrich_yearly.sh` re-runs dump, index, tag, report. `scheduling/*.plist.example` are launchd examples, not installed.

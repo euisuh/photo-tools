@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 from . import config
 from .metadata import writer_lock
 
@@ -123,17 +124,25 @@ def sync(source, target, apply=False):
     print(f"{'copied' if apply else 'would copy'} {copied}, conflict {conflicts}, extra {len(extra)}")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="config.toml")
+def arguments(parser):
+    parser.add_argument("--config", default=argparse.SUPPRESS)
     parser.add_argument("--from", dest="source", default="master")
-    parser.add_argument("--to", choices=("euisuh", "t7"))
+    parser.add_argument("--to", help="Approved backup volume")
     parser.add_argument("--union", action="store_true", help="union of all plugged volumes, any direction")
     parser.add_argument("--volumes", help="union: comma list, default every configured volume")
     parser.add_argument("--timeout", type=float, default=60, help="union: seconds without progress before a volume is skipped")
     parser.add_argument("--rehash", action="store_true", help="union: hash all files, ignoring cached hashes")
     parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args(argv)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(config="config.toml")
+    arguments(parser)
+    return run(parser.parse_args(argv), parser)
+
+
+def run(args, parser):
     if not args.union and not args.to:
         parser.error("--to or --union is required")
     if args.rehash and not args.union:
@@ -145,17 +154,25 @@ def main(argv=None):
         if args.union:
             from . import union
             out = union.union(cfg, args.volumes.split(",") if args.volumes else None, args.apply, args.timeout, args.rehash)
-            return 1 if out["unplaced"] else 0  # a planned file that cannot be placed is a failure
+            return int(bool(out["unplaced"] or out["move_conflicts"]))
         from . import regroup  # log master moves, replay them on the backup first
         source, target = (check_root(cfg["roots"][name]) for name in (args.source, args.to))
+        if source == target or source.is_relative_to(target) or target.is_relative_to(source):
+            raise ValueError("Sync roots must not overlap")
         with writer_lock(source, target, enabled=args.apply):
             for name, root in ((args.source, source), (args.to, target)):
                 config.require_approved(cfg, name, config.volume_id(root))
-            if args.source == "master" and (source / "_index" / "state.csv").exists():
-                regroup._detect(cfg, source, args.apply)
-                regroup._replay(source, target, args.to, args.apply)
+                if os.path.lexists(root / "_index" / "union") or any(
+                        r["origin"] != "master" for r in regroup.rd(root, "ledger")):
+                    raise ValueError(f"Legacy sync refused for {name}; use --union --volumes master,{args.to}")
+            if args.source == "master":
+                if (source / "_index" / "state.csv").exists():
+                    regroup._detect(cfg, source, args.apply)
+                if any(regroup.rd(root, "ledger") for root in (source, target)):
+                    if regroup._replay(source, target, args.to, args.apply, cfg.get("approved_volumes", {})):
+                        return 1
             sync(source, target, args.apply)
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, sqlite3.Error) as error:
         parser.exit(1, f"sync: {error}\n")
     return 0
 

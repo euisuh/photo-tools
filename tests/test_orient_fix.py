@@ -53,7 +53,8 @@ class OrientFix(unittest.TestCase):
         self.f.write_bytes(JPEG)
         self.old = sha(self.f)
         self.db = self.base / "local" / "photos.db"
-        self.cfg = {"roots": {"master": self.m}, "paths": {"index_db": self.db}}
+        self.cfg = {"roots": {"master": self.m}, "paths": {"index_db": self.db},
+                    "approved_volumes": {"master": "mmmmmmmm-0000"}}
 
     def decisions(self, *rows, head="path,sha256,action,rotation"):
         p = self.base / "orient_decisions.csv"

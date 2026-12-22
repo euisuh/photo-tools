@@ -1,25 +1,55 @@
-"""Benchmark deterministic union crash recovery using temporary archives."""
+"""Benchmark deterministic archive crash recovery using temporary archives."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 from time import perf_counter
 from unittest.mock import patch
 
-from phototools import sync, union
+from phototools import ingest, sync, union
 from .run import HERE, contents, populate
 
 CRASH = 86
 PHOTO = "complete synthetic photo"
 OLD, NEW = "trip/a.jpg", "album/a.jpg"
-SCENARIOS = ("partial-copy", "move-before-unlink")
+SCENARIOS = ("partial-copy", "move-before-unlink", "ingest-partial", "ledger-commit")
+INGESTED = "2023/2023-Q4 Dump/a.jpg"  # populate uses a fixed November 2023 timestamp
 
 
-def crash_apply(scenario, config):
+def ingest_args(config):
+    return ["--config", str(config), "--apply", "--no-exif", str(Path(config).parent / "card")]
+
+
+def crash_apply(scenario, config, call):
+    if scenario == "ingest-partial":
+        def interrupt(source, target, length):
+            target.write(source.read(4))
+            target.flush()
+            os.fsync(target.fileno())
+            os._exit(CRASH)
+
+        with patch.object(shutil, "copyfileobj", interrupt):
+            return ingest.main(ingest_args(config))
+
+    if scenario == "ledger-commit":
+        remaining = int(call)
+        write = union.wr
+
+        def interrupt(*args):
+            nonlocal remaining
+            write(*args)
+            remaining -= 1
+            if remaining == 0:
+                os._exit(CRASH)
+
+        with patch.object(union, "wr", interrupt):
+            return sync.main(["--config", config, "--union", "--apply"])
+
     def partial_copy(source, target, on_open=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         with source.open("rb") as original, target.open("xb") as partial:
@@ -45,13 +75,13 @@ def run_checked(command, expected=0):
     return perf_counter() - start
 
 
-def benchmark(scenario):
+def benchmark(scenario, call=1):
     with tempfile.TemporaryDirectory(prefix="photo-fault-") as folder:
         base = Path(folder).resolve()
         volumes = base / "volumes"
         master, backup = (volumes / name / "98_photo" for name in ("master", "t7"))
         for name, root in (("master", master), ("t7", backup)):
-            populate(root, {OLD: PHOTO} if name == "master" else {})
+            populate(root, {OLD: PHOTO} if name == "master" and scenario != "ingest-partial" else {})
             (root / "_index").mkdir()
             (root / "_index/VOLUME_ID").write_text(f"name={name}\nuuid=fault-{name}\n", encoding="utf-8")
         config = base / "config.toml"
@@ -59,21 +89,38 @@ def benchmark(scenario):
                           f'index_db = "{(base / "photos.db").as_posix()}"\n'
                           '[approved_volumes]\nmaster = "fault-master"\nt7 = "fault-t7"\n', encoding="utf-8")
         apply = [sys.executable, "-m", "phototools.sync", "--config", str(config), "--union", "--apply"]
-        if scenario == "move-before-unlink":
+        if scenario == "ingest-partial":
+            populate(base / "card", {"a.jpg": PHOTO})
+        if scenario in ("move-before-unlink", "ledger-commit"):
             run_checked(apply)
             (master / NEW).parent.mkdir()
             (master / OLD).rename(master / NEW)
         failed = run_checked([sys.executable, "-c",
                               "import sys; from fixtures.preservation.faults import crash_apply; "
-                              "sys.exit(crash_apply(*sys.argv[1:]))", scenario, str(config)], CRASH)
-        interrupted = {OLD: PHOTO[:4]} if scenario == "partial-copy" else {OLD: PHOTO, NEW: PHOTO}
+                              "sys.exit(crash_apply(*sys.argv[1:]))", scenario, str(config), str(call)], CRASH)
+        interrupted = {
+            "partial-copy": {OLD: PHOTO[:4]},
+            "move-before-unlink": {OLD: PHOTO, NEW: PHOTO},
+            "ingest-partial": {},
+            "ledger-commit": {NEW: PHOTO},
+        }[scenario]
         if contents(backup) != interrupted:
             raise AssertionError(f"unexpected interrupted layout: {contents(backup)}")
         # The child has exited and nobody else can be writing to these temporary archives.
         for root in (master, backup):
-            (root / "_index/orient.lock").unlink()
-        recovery = run_checked(apply)
-        expected = {OLD if scenario == "partial-copy" else NEW: PHOTO}
+            (root / "_index/orient.lock").unlink(missing_ok=True)
+        recovery = 0
+        if scenario == "ingest-partial":
+            run_checked(apply)  # union between crash and ingest recovery must see no partial
+            if contents(master) or contents(backup):
+                raise AssertionError("union exposed the staged partial")
+            recovery += run_checked([sys.executable, "-m", "phototools.ingest", *ingest_args(config)])
+            staged = list((master / "_index/ingest_tmp").iterdir())
+            quarantined = list((master / "_index/quarantine").iterdir())
+            if staged or [p.read_text() for p in quarantined] != [PHOTO[:4]]:
+                raise AssertionError("ingest did not quarantine its staged partial")
+        recovery += run_checked(apply)
+        expected = {{"partial-copy": OLD, "ingest-partial": INGESTED}.get(scenario, NEW): PHOTO}
         if contents(master) != expected or contents(backup) != expected:
             raise AssertionError("recovery did not converge to the expected paths and bytes")
         run_checked(apply)
@@ -89,8 +136,11 @@ def main():
     parser.add_argument("scenario", choices=SCENARIOS, nargs="?")
     args = parser.parse_args()
     for scenario in (args.scenario,) if args.scenario else SCENARIOS:
-        failed, recovery = benchmark(scenario)
-        print(f"PASS {scenario}: interrupted {failed:.3f}s, recovery {recovery:.3f}s")
+        # Two drives, two ledger writes and three inventory bookkeeping writes per drive.
+        for call in range(1, 9 if scenario == "ledger-commit" else 2):
+            failed, recovery = benchmark(scenario, call)
+            label = f"{scenario} ({call}/8)" if scenario == "ledger-commit" else scenario
+            print(f"PASS {label}: interrupted {failed:.3f}s, recovery {recovery:.3f}s")
     return 0
 
 
