@@ -77,12 +77,19 @@ def refuse_delete_source(source, cfg):
         raise ValueError(f"--delete-source refused: {source} is a filesystem, home or volume root")
 
 
-def ingest(source, root, database, apply=False, no_exif=False, delete_source=False, volumes=(), mounted=None):
+def ingest(source, root, database, apply=False, no_exif=False, delete_source=False, *, cfg):
     source, root = check_root(source), check_root(root)
+    mounted = {Path(r).resolve(): name for name, r in cfg["roots"].items()}
+    if root not in mounted:
+        raise ValueError(f"Ingest destination is not a configured volume: {root}")
+    volumes = [*mounted, *(h for h in cfg.get("root_hints", {}).values() if h)]
     for v in (root, *volumes):  # any photo volume, not just the target: library files are never "source"
         v, s = Path(v).expanduser().resolve(), source.resolve()
         if s == v or s.is_relative_to(v) or v.is_relative_to(s):
             raise ValueError(f"Ingest source {source} overlaps photo volume {v}; refusing before any copy")
+    for volume, name in mounted.items():
+        config.require_approved(cfg, name, config.volume_id(volume))
+    mounted_paths = {str(r) for r in mounted}
     database = config.safe_output(database, [source, root])
     if protected(database):
         raise ValueError("Protected DB path")
@@ -106,7 +113,7 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 continue
             recopy = None
             if rcon or sha in fresh:
-                where, recopy, unverified = library_copy(rcon, sha, fresh, apply, path, mounted, directories, legacy)
+                where, recopy, unverified = library_copy(rcon, sha, fresh, apply, path, mounted_paths, directories, legacy)
                 if where:
                     skips.append(f"SKIP    {path} == {where}")
                     proven.append((path, sha, where))
@@ -182,7 +189,12 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
                 why = ("library copy is the source itself" if same_file(lib, path)
                        else "library copy changed or missing" if not (Path(lib).is_file() and digest(Path(lib)) == sha)
                        else "source changed" if digest(path) != sha else None)
-            except OSError as error:
+                if why is None:
+                    proof_root = next(parent for parent in Path(lib).resolve().parents if parent in mounted)
+                    config.require_approved(cfg, mounted[proof_root], config.volume_id(proof_root))
+            except StopIteration:
+                why = "library copy is outside approved volumes"
+            except (OSError, ValueError) as error:
                 why = f"unreadable ({error})"
             if why:
                 print(f"KEPT    {path} ({why})")
@@ -219,10 +231,8 @@ def main(argv=None):
         db.require_current_roots(cfg)
         if args.delete_source:
             refuse_delete_source(args.source, cfg)
-        mounted = {str(Path(r).resolve()) for r in cfg["roots"].values()}
-        volumes = [*cfg["roots"].values(), *(h for h in cfg.get("root_hints", {}).values() if h)]
         code = ingest(args.source, cfg["roots"][args.root], cfg["paths"]["index_db"], args.apply, args.no_exif,
-                      args.delete_source, volumes, mounted)
+                      args.delete_source, cfg=cfg)
         if args.apply:  # remember which volume each root is, so a later mount rename maps exactly
             connection = db.connect(cfg["paths"]["index_db"], [args.source, *cfg["roots"].values()])
             try:

@@ -81,6 +81,15 @@ class Changed(OSError):
     """Content differs from the planned sha after the move step: both names are kept."""
 
 
+def require_distinct_entries(old, new):
+    # Hard links are valid recovery destinations. Aliased spellings of one name are not.
+    if old == new or (old.is_file() and new.is_file() and old.samefile(new)
+                      and old.parent.samefile(new.parent)
+                      and (old.name == new.name
+                           or not {old.name, new.name} <= set(os.listdir(old.parent)))):
+        raise ValueError(f"Move source and destination are the same directory entry: {old} / {new}")
+
+
 def finish_move(old, new, sha):
     """Drop the source only once the destination re-hashes to the planned sha (a hard link
     shares the inode, so this also catches a write that raced the link)."""
@@ -217,12 +226,12 @@ def detect(name, scanned, ledger, ts):
     gone, new = sorted(prev.keys() - cur.keys()), sorted(cur.keys() - prev.keys())
     modified = sorted(r for r in cur.keys() & prev.keys() if cur[r] != prev[r]["sha256"])
     pool = {}
-    for rel in gone:
+    for rel in reversed(gone):
         pool.setdefault(prev[rel]["sha256"], []).append(rel)
     moves, fresh = [], []
     for rel in new:
         if pool.get(cur[rel]):
-            moves.append((pool[cur[rel]].pop(0), rel))
+            moves.append((pool[cur[rel]].pop(), rel))
         else:
             fresh.append(rel)
     seq = max([int(r["seq"]) for r in ledger if r["origin"] == name] + [0])
@@ -303,11 +312,16 @@ def replay(vols, views, ledger, out):
 
 def tombstones(ledger):
     """(fold(path), sha256) -> the delete/replace row that kills that placement. A later `restore`
-    row with the same key voids it (undo); a newer delete after that kills it again."""
+    row voids it. A confirmed replacement can revive an earlier version from the same origin."""
     dead = {}
     for r in ledger:  # replay order
         key = (fold(r["old_rel"]), r["sha256"])
         if r["op"] in ("delete", "replace"):
+            if r["op"] == "replace" and r.get(r["origin"]) == "done":
+                revived = (key[0], r["new_sha256"])
+                previous = dead.get(revived)
+                if previous and previous["op"] == "replace" and previous["origin"] == r["origin"] and revived != key:
+                    del dead[revived]
             dead[key] = r
         elif r["op"] == "restore":
             dead.pop(key, None)
@@ -323,12 +337,14 @@ def replay_tombstones(vols, views, ledger, out, dead):
 
     def current(row):
         """Newest version of a replace chain at the same path (A->B, B->C gives C)."""
-        seen = {row["sha256"]}
+        seen = set()
         while True:
+            if row["sha256"] in seen:
+                raise ValueError(f"Unresolved replacement cycle at {row['old_rel']}")
+            seen.add(row["sha256"])
             nxt = dead.get((fold(row["old_rel"]), row["new_sha256"]))
-            if not nxt or nxt["op"] != "replace" or nxt["new_sha256"] in seen:
+            if not nxt or nxt["op"] != "replace":
                 return row["new_sha256"]
-            seen.add(row["new_sha256"])
             row = nxt
 
     retire = []
@@ -405,11 +421,13 @@ def plan_copies(vols, views, ledger, out, dead=()):
     for rel, sha in placements:
         bases.setdefault(sha, set()).add(fold(base_of(rel, sha)))
     out["duplicates"] = sorted(sha for sha, b in bases.items() if len(b) > 1)
+    present = {v: {(sha, fold(base_of(rel, sha))) for rel, sha, *_ in views[v].held.values()} for v in vols}
     for (rel, sha), (src, size) in sorted(placements.items()):
         base = base_of(rel, sha)
+        key = sha, fold(base)
         for v in vols:
             view = views[v]
-            if any(fold(base_of(x, sha)) == fold(base) for x in view.shas.get(sha, ())):
+            if key in present[v]:
                 continue  # placement (or one of its conflict copies) already there
             if (v, fold(rel), sha) in excluded and view.shas.get(sha):
                 continue  # move conflict: v keeps its own placement of this sha
@@ -426,6 +444,7 @@ def plan_copies(vols, views, ledger, out, dead=()):
                 out["unplaced"].append(f"{v}: {dest} (sha {sha[:8]} from {src}) cannot be created: name or parent is a file")
                 continue
             view.add(dest, sha, size, None, None)
+            present[v].add((sha, fold(base_of(dest, sha))))
             out["actions"].append({"kind": "copy", "vol": v, "src_vol": src, "src_rel": rel, "rel": dest,
                                    "sha": sha, "size": size, "status": "pending"})
 
@@ -517,11 +536,13 @@ def resume_volume(v, root, entries, journal, apply, notes):
         if a["status"] != "pending":
             continue
         path = target_path(root, a["rel"])
+        src = target_path(root, a["src_rel"]) if a["kind"] == "move" else None
+        if src:
+            require_distinct_entries(src, path)
         if not path.is_file() or not ours(journal.get((a["rel"], a["sha"])), path):
             continue
         size = path.stat().st_size
         if size == a["size"] and digest(path) == a["sha"]:
-            src = target_path(root, a["src_rel"]) if a["kind"] == "move" else None
             if src and src.is_file() and apply:
                 finish_move(src, path, a["sha"])
                 notes.append(f"{a['vol']}: finished interrupted move {a['src_rel']} -> {a['rel']}")

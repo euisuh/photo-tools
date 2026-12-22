@@ -14,6 +14,24 @@ UTF-8 payloads and have fixed mtimes. Run the corpus on each operating system
 or filesystem you support to exercise its native path behavior. The repository's
 unit tests separately simulate interrupted copies and exFAT's link restrictions.
 
+## Crash-recovery benchmark
+
+Run from the repository root on macOS or Linux with Python 3.11 or newer.
+
+```sh
+python3 -m fixtures.preservation.faults
+python3 -m fixtures.preservation.faults move-before-unlink
+```
+
+`partial-copy` exits the writer after the journal owns a four-byte partial
+file. `move-before-unlink` exits after creating the second name and before
+removing the first. The runner waits for the child to exit, verifies the
+interrupted layout and clears the stale writer locks in its temporary archive.
+It then checks recovered paths and bytes on both drives and verifies that a
+second apply has no work. Times include Python startup and the full apply
+command. Use the same filesystem and Python version when comparing runs.
+Set `TMPDIR` to an empty test location on the filesystem you want to exercise.
+
 ## Use with another backup tool
 
 ```sh

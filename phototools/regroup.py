@@ -371,17 +371,22 @@ def undo(cfg, from_seq, apply=False):
 
 
 def _undo(cfg, master, from_seq, apply):
-    n = 0
+    n = conflicts = 0
     for r in reversed([r for r in rd(master, "ledger") if r["op"] == "move" and r["origin"] == "master"
                                     and int(r["seq"]) >= from_seq]):
         new, old = target_path(master, r["new_rel"]), target_path(master, r["old_rel"])
         if new.is_file() and not old.exists():
+            if digest(new) != r["sha256"]:
+                print(f"undo conflict (hash differs): {r['new_rel']}")
+                conflicts += 1
+                continue
             n += 1
             if apply:
-                move_exclusive(new, old)
+                move_exclusive(new, old, r["sha256"])
     print(f"undo: {'moved back' if apply else 'would move back'} {n}")
     if apply:
         _detect(cfg, master, True)
+    return int(conflicts > 0)
 
 
 def main(argv=None):
@@ -417,10 +422,10 @@ def main(argv=None):
             with writer_lock(master):
                 wr(master, "pending", [])
         elif a.command == "undo":
-            undo(cfg, a.from_seq or p.error("--from-seq required"), a.apply)
+            return undo(cfg, a.from_seq or p.error("--from-seq required"), a.apply)
     except (OSError, ValueError, KeyError, sqlite3.Error) as e:
         sys.exit(f"regroup: {e}")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

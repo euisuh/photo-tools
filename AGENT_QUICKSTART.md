@@ -37,6 +37,7 @@ The user can put new photos or videos on any drive, usually T7. Then:
 5. Optional grouping of dumps: `sh scripts/regroup.sh plan`, show the report, then `apply` after approval.
 
 Ingesting from a card or phone: `sh scripts/ingest.sh SRC --root t7` (or `master`), dry run, then `--apply`. Afterwards run the union sync above. Do not ingest the same card to two roots; sync copies it.
+Ingest requires an approved name and UUID for every discovered photo drive, including drives used to prove duplicates. If approval fails, check the drive label and `[approved_volumes]` before retrying.
 Ingest refuses a source inside any `98_photo` (so not `T7/98_photo/New`). Intake folder for files already on a drive: use a sibling of `98_photo` on the same volume, e.g. `/Volumes/T7/Intake`, and run `ingest.sh /Volumes/T7/Intake --root t7`. Without `--delete-source` the Intake folder keeps its files (delete them by hand once verified); with it, only re-hashed duplicates are removed. Files dropped directly into `98_photo/New` are covered by `sync.sh --union` instead (they are copied to the other drives as they are, but not renamed into a Dump).
 Adding on T7 alone, then plugging in the master: `sync.sh --union` copies the new files to the master and lists them in `_index/pending_index.csv`; then the index refresh. Nothing diverges because ingest only wrote new files and a t7 row in photos.db.
 
@@ -102,7 +103,7 @@ Order for a new batch: import or add, union sync, index refresh on the master, o
 - `conflict:` lines and "changed during sync" listings need the user. The run exits nonzero.
 - A file removed by hand on one drive is still copied back from another. Deletions propagate only as ledger tombstones (`ledger-delete`).
 - Old tool copies (`_index/photo-tools/` on a drive, see its `VERSION`) crash writing a ledger that has `new_sha256`/`reason` data, i.e. after the first `ledger-delete`/`ledger-replace` row. Update every drive's tool copy before the first `--apply`. This version keeps unknown ledger columns when it rewrites a ledger; old copies do not, so refreshing them is mandatory, not optional. Ledgers without such rows stay in the old format.
-- A tombstone stays forever: re-adding the same bytes at a deleted path gets them quarantined again until `ledger-restore`. Ingest does not read the ledger yet: a card holding a replaced file's old bytes is ingested as new.
+- A delete tombstone stays active until `ledger-restore`. A confirmed replacement can make an earlier version from the same origin current again. Union refuses unresolved replacement cycles. Ingest does not read the ledger yet, so a card holding a replaced file's old bytes is ingested as new.
 - Credentials and 401/403: not relevant here; this is all local.
 
 ## Not yet verified

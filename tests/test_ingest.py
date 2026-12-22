@@ -28,7 +28,8 @@ class Ingest(unittest.TestCase):
         self.dbp = self.base / "home/index/photos.db"
         self.conf = self.base / "config.toml"
         self.conf.write_text(f'[discovery]\nvolumes_dir = "{self.vols}"\n[paths]\nindex_db = "{self.dbp}"\n'
-                             '[grouping]\ngap_hours = 12\ndistance_km = 50\nmin_cluster_files = 8\nmax_span_days = 7\n')
+                             '[grouping]\ngap_hours = 12\ndistance_km = 50\nmin_cluster_files = 8\nmax_span_days = 7\n'
+                             '[approved_volumes]\nmaster = "m-uuid"\nt7 = "t-uuid"\n')
 
     def put(self, base, rel, data, mtime=STAMP):
         p = base / rel
@@ -199,6 +200,50 @@ class Ingest(unittest.TestCase):
         self.assertTrue(src.exists())
         self.assertIn("source file itself", out)
 
+    def test_wrong_uuid_rejects_destination_and_duplicate_proof(self):
+        src = self.put(self.src, "a.jpg", b"dup")
+        identity = self.root / "_index/VOLUME_ID"
+        identity.write_text("name=master\nuuid=wrong\n")
+        for flags in ((), ("--apply", "--delete-source")):
+            code, out = self.run_ingest(*flags)
+            self.assertEqual(code, 1, out)
+            self.assertIn("unapproved identity", out)
+        self.assertFalse(self.dbp.exists())
+        self.assertFalse(list(self.root.rglob("*.jpg")))
+
+        identity.write_text("name=master\nuuid=m-uuid\n")
+        backup = self.vols / "T7" / "98_photo"
+        lib = self.put(backup, "2024/a.jpg", b"dup")
+        ident = backup / "_index/VOLUME_ID"
+        ident.parent.mkdir()
+        ident.write_text("name=t7\nuuid=wrong\n")
+        with contextlib.closing(db.connect(self.dbp)) as con, con:
+            con.execute("INSERT INTO file(root,rel_nfc,size,sha256) VALUES(?,?,?,?)",
+                        (str(backup), "2024/a.jpg", 3, hashlib.sha256(b"dup").hexdigest()))
+        code, out = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1, out)
+        self.assertIn("unapproved identity", out)
+        self.assertEqual(src.read_bytes(), lib.read_bytes())
+        self.assertFalse(list(self.root.rglob("*.jpg")))
+
+    def test_delete_source_rechecks_proof_volume_uuid(self):
+        from unittest.mock import patch
+        src = self.put(self.src, "a.jpg", b"dup")
+        self.assertEqual(self.run_ingest("--apply")[0], 0)
+        identity = self.root / "_index/VOLUME_ID"
+        real = ingest.library_copy
+
+        def swap_identity(*args):
+            result = real(*args)
+            identity.write_text("name=master\nuuid=wrong\n")
+            return result
+
+        with patch.object(ingest, "library_copy", swap_identity):
+            code, out = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1, out)
+        self.assertIn("unapproved identity", out)
+        self.assertEqual(src.read_bytes(), b"dup")
+
 
 class PartialMount(unittest.TestCase):
     """Any subset of drives may be plugged in. Rows of an unplugged drive are unverifiable."""
@@ -215,7 +260,8 @@ class PartialMount(unittest.TestCase):
             (r / "_index/VOLUME_ID").write_text(f"name={n}\nuuid={n}-uuid\n")
             roots[n] = r.resolve()
         conf = self.base / f"conf_{'_'.join(names)}.toml"
-        conf.write_text(f'[discovery]\nvolumes_dir = "{vols}"\n[paths]\nindex_db = "{self.dbp}"\n')
+        conf.write_text(f'[discovery]\nvolumes_dir = "{vols}"\n[paths]\nindex_db = "{self.dbp}"\n'
+                        '[approved_volumes]\nmaster = "master-uuid"\nt7 = "t7-uuid"\n')
         self.conf = conf
         return roots
 

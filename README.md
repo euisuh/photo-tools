@@ -65,7 +65,7 @@ python3 -m phototools.sync --config "$D"/config.toml --union --apply
 
 `--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
 
-With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync refuses unapproved name and UUID pairs, including on dry runs. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
+With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync and ingest require approved name and UUID pairs, including on dry runs. Ingest checks all discovered photo drives and rechecks the proof drive before removing a card file with `--delete-source`. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
 
 ## Safety
 
@@ -101,6 +101,7 @@ for model and format details.
 ## Preservation fixtures
 
 Run `python3 fixtures/preservation/run.py` for six synthetic archive cases.
+Run `python3 -m fixtures.preservation.faults` to time recovery from an interrupted copy or move on temporary archives.
 Other backup projects can run the same checks through a command adapter.
 See the [fixture format and adapter contract](fixtures/preservation/README.md).
 

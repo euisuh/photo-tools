@@ -1,6 +1,6 @@
 import os, sqlite3, tempfile, unittest
 from pathlib import Path
-from phototools import regroup
+from phototools import db, regroup
 
 
 def make(tmp):
@@ -49,6 +49,21 @@ class Regroup(unittest.TestCase):
             regroup.undo(cfg, 1, True)
             self.assertTrue((m / "2020/2020-Q1 Dump/a.jpg").exists())
             self.assertEqual(len(regroup.rd(m, "ledger")), 2)  # undo logged as a move too
+
+    def test_undo_refuses_changed_file_in_preview_and_apply(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = make(Path(t).resolve())
+            master = cfg["roots"]["master"]
+            db.connect(cfg["paths"]["index_db"]).close()
+            put(master, "dump/a.jpg", b"old")
+            regroup.init_state(cfg)
+            (master / "dump/a.jpg").rename(master / "a.jpg")
+            regroup.detect(cfg, True)
+            (master / "a.jpg").write_bytes(b"new")
+            for apply in (False, True):
+                self.assertEqual(regroup.undo(cfg, 1, apply), 1)
+                self.assertEqual((master / "a.jpg").read_bytes(), b"new")
+                self.assertFalse((master / "dump/a.jpg").exists())
 
     def test_replay_hash_mismatch_is_conflict(self):
         with tempfile.TemporaryDirectory(dir=os.path.realpath("/private/tmp")) as t:

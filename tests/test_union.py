@@ -299,6 +299,38 @@ class Union(unittest.TestCase):
             self.assertEqual(self.tree(v), {"x/a.jpg": sha(A), "y/a.jpg": sha(A)})
 
     # 8
+    def test_copy_planner_normalizes_duplicate_placements_once_per_pass(self):
+        count = 100
+        content = sha(A)
+        stats = {f"folder-{i}/a.jpg": (len(A), None, None, content, None) for i in range(count)}
+        views = {"master": union.View(stats), "t7": union.View({})}
+        out = {"actions": [], "path_conflicts": set(), "unplaced": []}
+        with patch.object(union, "base_of", wraps=union.base_of) as normalize:
+            union.plan_copies(list(views), views, [], out)
+        self.assertEqual(len(out["actions"]), count)
+        self.assertEqual(out["duplicates"], [content])
+        self.assertLessEqual(normalize.call_count, count * 4)
+
+    def test_resume_rejects_move_to_same_entry(self):
+        path = self.put("master", "trip/café.jpg", A)
+        root = self.r["master"]
+        ident = {"master": {"uuid": self.cfg["approved_volumes"]["master"]}}
+        for src in ("trip/./café.jpg", unicodedata.normalize("NFD", "trip/café.jpg"),
+                    "TRIP/café.jpg", "trip/CAFÉ.JPG"):
+            if src != src.lower() and not (root / src).exists():
+                continue
+            action = {"vol": "master", "kind": "move", "rel": "trip/café.jpg", "src_rel": src,
+                      "size": len(A), "sha": sha(A), "status": "pending"}
+            union.save_plans(self.r, ident, {"volumes": ["master"], "created": "", "complete": False,
+                                             "actions": [action]})
+            journal = union.udir(root) / "journal.jsonl"
+            journal.write_text(json.dumps({"rel": action["rel"], "sha": sha(A), "ino": path.stat().st_ino,
+                                           **ident["master"]}) + "\n")
+            for apply in (False, True):
+                with self.subTest(src=src, apply=apply), self.assertRaisesRegex(ValueError, "same directory entry"):
+                    union.resume({"master": root}, ident, apply, [])
+                self.assertEqual(path.read_bytes(), A)
+
     def test_08_interrupted_copy_then_resume(self):
         self.put("master", "d/a.jpg", A)
         self.put("master", "d/b.jpg", B)
@@ -966,6 +998,35 @@ class Union(unittest.TestCase):
         self.run_union(["master", "euisuh"])
         self.assertEqual(self.tree("euisuh"), {"x/p.jpg": sha(N)})
         self.assertEqual(self.quarantined("euisuh"), [f"{sha(B)[:8]}_p.jpg"])
+
+    def test_confirmed_replacement_can_return_to_an_earlier_version(self):
+        rel = "x/p.jpg"
+        self.baseline(["master", "t7", "euisuh"], {rel: A})
+        for old, new in ((A, B), (B, A), (A, B)):
+            self.put("master", rel, new)
+            replace_plan = self.csv_plan("path,old_sha256,new_sha256", (rel, sha(old), sha(new)))
+            self.quiet(ledger.replace, replace_plan, True)
+            self.run_union(["master", "t7"])
+            self.assertEqual(self.tree("t7"), {rel: sha(new)})
+        self.run_union(["master", "euisuh"])
+        self.assertEqual(self.tree("euisuh"), {rel: sha(B)})
+        self.assertEqual(self.run_union(["master", "t7", "euisuh"])["actions"], [])
+
+    def test_conflicting_replacement_origins_cannot_form_a_cycle(self):
+        rel = "x/p.jpg"
+        self.put("master", rel, A)
+        self.put("t7", rel, B)
+        rows = []
+        ledger.add_row(rows, "replace", rel, rel, sha(B), len(A), "done", sha(A))
+        row = ledger.add_row(rows, "replace", rel, rel, sha(A), len(B), "", sha(B))
+        row.update(origin="t7", t7="done")
+        regroup.wr(self.r["master"], "ledger", rows[:1])
+        regroup.wr(self.r["t7"], "ledger", rows[1:])
+        with self.assertRaisesRegex(ValueError, "replacement cycle"):
+            self.run_union(["master", "t7"])
+        self.assertEqual(self.tree("master"), {rel: sha(A)})
+        self.assertEqual(self.tree("t7"), {rel: sha(B)})
+        self.assertEqual(self.quarantined("t7"), [])
 
     def test_retire_of_a_pending_move_destination(self):
         self.baseline(["master", "t7"], {"d/p.jpg": A, "d/k.jpg": A})
