@@ -171,7 +171,7 @@ var DEG={cw90:90,ccw90:-90,"180":180},OPP={cw90:"ccw90",ccw90:"cw90"};
 function eff(i){var a=S[i]||"keep",r=D[i].r;return a=="accept"?r:a=="flip"?OPP[r]:null}
 function cls(i){return"t "+({accept:"a",flip:"f"}[S[i]]||"")}
 function draw(){var g=document.getElementById('grid');g.innerHTML="";var s=pg*PER,e=Math.min(D.length,s+PER);
-for(var i=s;i<e;i++){var d=D[i],t=document.createElement('div');t.className=cls(i);t.id="t"+i;
+for(let i=s;i<e;i++){var d=D[i],t=document.createElement('div');t.className=cls(i);t.id="t"+i;
 var o=document.createElement('div');o.className='box';var im=document.createElement('img');im.alt="";
 if(d.t)im.src="data:image/jpeg;base64,"+d.t;im.id="i"+i;var r=eff(i);if(r)im.style.transform="rotate("+DEG[r]+"deg)";o.appendChild(im);t.appendChild(o);
 var n=document.createElement('div');n.className='n';n.textContent=d.p.split('/').pop();n.title=d.p;t.appendChild(n);

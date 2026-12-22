@@ -5,10 +5,12 @@ import contextlib
 import csv
 import hashlib
 import io
+import json
 import os
 import stat
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -385,6 +387,39 @@ class OrientFix(unittest.TestCase):
             code = cli.main(["--config", str(conf), "orient-apply", "--decisions", str(self.decisions(f"{REL},{self.old},accept,cw90"))])
         self.assertEqual(code, 0)
         self.assertIn("dry run", out.getvalue())
+
+
+class ReviewExport(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs Node to exercise the review page JavaScript")
+    def test_first_tile_exports_its_own_path_sha_and_action(self):
+        tiles = [{"p": f"photo,{i}.jpg", "s": str(i) * 64, "r": "cw90", "c": 1} for i in range(1, 4)]
+        script = orient_fix.PAGE.split("<script>")[1].split("</script>")[0].replace("__PAGE__", "3")
+        dom = """
+const elements = new Map();
+function element() {
+    return {children: [], style: {}, appendChild(child) { this.children.push(child); },
+            remove() {}, click() {}, set id(id) { elements.set(id, this); }};
+}
+global.document = {
+    body: element(),
+    getElementById(id) {
+        if (!elements.has(id)) elements.set(id, element());
+        return elements.get(id);
+    },
+    createElement: element,
+    createTextNode(text) { return text; }
+};
+global.Blob = class { constructor(parts) { console.log(parts.join("")); } };
+global.URL = {createObjectURL() { return "blob:csv"; }};
+"""
+        setup = "document.getElementById('d').textContent = " + json.dumps(json.dumps(tiles)) + ";"
+        select = "document.getElementById('t0').children[3].children[0].onchange();"
+        export = "document.getElementById('exp').onclick();"
+        result = subprocess.run(["node"], input="\n".join((dom, setup, script, select, export)),
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(list(csv.reader(result.stdout.lstrip("\ufeff").strip().splitlines())),
+                         [["path", "sha256", "action", "rotation"],
+                          ["photo,1.jpg", "1" * 64, "accept", "cw90"]])
 
 
 class MoveAsideRace(unittest.TestCase):

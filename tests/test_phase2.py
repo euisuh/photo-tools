@@ -160,6 +160,13 @@ class Phase2Tests(unittest.TestCase):
         self.assertIn('&lt;flipped&gt;.jpg', html)
         self.assertNotIn('<flipped>', html)
 
+    def test_verify_fails_on_empty_backup_without_sampling(self):
+        self.file(self.roots['master'], 'missing.jpg')
+        code, output = self.run_main(verify.main, ['--roots', 'master,euisuh', '--sample', '0'])
+        self.assertEqual(code, 1)
+        self.assertIn('missing 1', output)
+        self.assertIn('hash-mismatch 0', output)
+
     def test_verify_seed_and_two_second_buckets(self):
         for i in range(5):
             self.file(self.roots['master'], f'{i}.jpg')

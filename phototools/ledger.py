@@ -8,6 +8,7 @@ Plan CSVs: delete `path,keeper[,sha256][,reason]`; replace `path,old_sha256,new_
 """
 
 import csv
+from pathlib import PurePosixPath
 import re
 from .regroup import IDX, now, rd, wr
 from .sync import check_root, digest, target_path
@@ -37,15 +38,15 @@ def delete(cfg, plan, apply=False):
     ledger = rd(master, "ledger")
     dead = tombstones(ledger)
     rows = read_plan(plan, ("path", "keeper"))
-    paths = {fold(r["path"]) for r in rows}
+    paths = {fold(str(PurePosixPath(r["path"]))) for r in rows}
     todo, bad = [], 0
     for r in rows:
-        p, k = r["path"], r["keeper"]
+        p, k = (str(PurePosixPath(r[key])) for key in ("path", "keeper"))
         try:
             pf, kf = target_path(master, p), target_path(master, k)
             if not pf.is_file() or not kf.is_file():
                 raise ValueError("path or keeper is not a file on the master")
-            if fold(p) == fold(k) or fold(k) in paths:
+            if fold(k) in paths or pf.samefile(kf):
                 raise ValueError("keeper is the path itself or is also being deleted")
             sha = digest(pf)
             if digest(kf) != sha or r.get("sha256", sha) not in ("", sha):
@@ -66,7 +67,8 @@ def delete(cfg, plan, apply=False):
         wr(master, "ledger", ledger)
         notes = []
         for (p, k, sha, size, why), row in zip(todo, mine):
-            if digest(target_path(master, p)) != sha or digest(target_path(master, k)) != sha:
+            pf, kf = target_path(master, p), target_path(master, k)
+            if pf.samefile(kf) or digest(pf) != sha or digest(kf) != sha:
                 raise OSError(f"changed since check, left alone: {p}")
             quarantine(master, p, notes, sha)
             row["master"] = "done"

@@ -21,6 +21,7 @@ def verify(roots, sample=200, seed=None):
     for name, files in inventories[1:]:
         details = {"missing": sorted(base.keys() - files.keys()),
                    "extra": sorted(files.keys() - base.keys()), "differs": [], "hash-mismatch": []}
+        mismatch += len(details["missing"])
         for rel in sorted(base.keys() & files.keys()):
             first, second = base[rel].stat(), files[rel].stat()
             if (first.st_size, first.st_mtime // 2) != (second.st_size, second.st_mtime // 2):

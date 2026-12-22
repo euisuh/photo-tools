@@ -1,7 +1,7 @@
 """Phase 3 (optional): offline CLIP scene tags. Read-only on media; writes only src='ml' rows to the DB.
 Run: KMP_DUPLICATE_LIB_OK=TRUE python3 -m phototools.scene --db index/photos.db --root /Volumes/MASTER/98_photo [--limit N]
 Resumable via done-ids file beside the DB. ponytail: one fixed label list; edit LABELS to tune."""
-import argparse, os, sqlite3, unicodedata, sys, time, subprocess, tempfile
+import argparse, os, sqlite3, unicodedata, time, subprocess, tempfile
 LABELS = ["beach","mountain","forest","city street","skyline","indoor room","restaurant food","portrait","group photo",
           "snow","night scene","sunset","museum or gallery","temple or shrine","castle or palace","garden or flowers",
           "boat or sea","car or road","airport or plane","school or classroom","party or event","pet or animal",
@@ -9,6 +9,19 @@ LABELS = ["beach","mountain","forest","city street","skyline","indoor room","res
 MODEL = "openai/clip-vit-base-patch32"
 feat = lambda o: o if hasattr(o, 'norm') else o.pooler_output  # transformers 5 returns an output object
 slug = lambda s: s.replace(" or ", "-").replace(" ", "-")
+
+
+def open_photo(path, image):
+    if str(path).lower().endswith((".heic", ".heif")):
+        with tempfile.TemporaryDirectory() as directory:
+            converted = os.path.join(directory, "photo.jpg")
+            subprocess.run(["sips", "-s", "format", "jpeg", "-Z", "448", path, "--out", converted],
+                           check=True, capture_output=True)
+            with image.open(converted) as photo:
+                return photo.convert("RGB")
+    with image.open(path) as photo:
+        photo.draft("RGB", (448, 448))
+        return photo.convert("RGB")
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--db", required=True); ap.add_argument("--root", required=True)
@@ -33,12 +46,7 @@ def main():
             p = os.path.join(a.root, rel)
             if not os.path.exists(p): p = os.path.join(a.root, unicodedata.normalize("NFD", rel))
             try:
-                if p.lower().endswith((".heic", ".heif")):  # no pillow-heif: let macOS sips make a small temp JPEG
-                    tmp = tempfile.mktemp(suffix=".jpg")
-                    subprocess.run(["sips", "-s", "format", "jpeg", "-Z", "448", p, "--out", tmp], check=True, capture_output=True)
-                    im = Image.open(tmp); imgs.append(im.convert("RGB")); os.remove(tmp)
-                else:
-                    im = Image.open(p); im.draft("RGB", (448, 448)); imgs.append(im.convert("RGB"))
+                imgs.append(open_photo(p, Image))
                 ids.append(fid)
             except Exception: bad += 1; ids.append(None)
         good = [f for f in ids if f is not None]

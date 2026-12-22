@@ -89,6 +89,24 @@ class PhotoToolsTests(unittest.TestCase):
             tags = rules.tags_for(record, {}, [dict(neighbour, **change)])
             self.assertIn("status:needs-review", [t[0] for t in tags])
 
+    def test_neighbour_index_preserves_ties_and_timezone_boundaries(self):
+        def record(path, taken, place):
+            return {"rel": path, "taken_utc": taken, "tags": [("place:" + place, "high", "gps")]}
+
+        index = rules.GPSNeighbours([
+            record("folder/z.jpg", "2025-01-01T10:00:00Z", "loses-time-tie"),
+            record("folder/b.jpg", "2025-01-01T12:00:00+02:00", "loses-offset-tie"),
+            record("folder/a.jpg", "2025-01-01T12:00:00Z", "wins"),
+            record("folder/naive.jpg", "2025-01-01T11:00:00", "naive"),
+            record("other/a.jpg", "2025-01-01T11:00:00Z", "other-folder"),
+        ])
+        target = {"rel": "folder/query.jpg", "taken_utc": "2025-01-01T11:00:00Z"}
+        self.assertIn(("place:wins", "medium", "nbr"), rules.tags_for(target, {}, index))
+        target["taken_utc"] = "2025-01-01T12:00:00+02:00"
+        self.assertIn(("place:loses-offset-tie", "medium", "nbr"), rules.tags_for(target, {}, index))
+        target["taken_utc"] = "2025-01-01T11:00:00"
+        self.assertIn(("place:naive", "medium", "nbr"), rules.tags_for(target, {}, index))
+
     def test_geo_nearest_and_global_edges(self):
         self.assertEqual(len((FIXTURES / "geonames.txt").read_text().splitlines()), 30)
         city, cc, km = self.cities.nearest(25.28, 51.52)

@@ -132,9 +132,21 @@ Tests mock exiftool, use the small fixtures, check resume/NFC/protected paths, a
 audit writes during an end-to-end library run. No project lint/typecheck commands
 or third-party tooling are configured.
 
-Phase 3 may optionally use CLIP through `open_clip`, run offline, and store
-`scene:*` tags with `src=ml`, kept separate from deterministic tags. No ML code or
-dependencies are included here.
+## Offline semantic search
+
+Install optional dependencies in a separate Python environment with
+`python -m pip install torch Pillow transformers`. Place a complete CLIP model
+snapshot such as `openai/clip-vit-base-patch32` on disk before running search.
+Pass the snapshot directory to `--model`. Model and processor loads use local
+files only. The query, photos, and scores stay on the machine.
+
+`python -m phototools.search --root ROOT --model CHECKPOINT "boats on a lake"`
+returns up to 20 results as JSON lines. `--limit` controls the result count and
+`--batch` controls how many photos are scored together. Scoring runs on Apple
+Metal when available and otherwise uses the CPU. Each query reads the photos
+again. Supported formats are the repo's photo extensions, with macOS `sips`
+used for HEIC and HEIF. Photos that fail decoding are reported on stderr and
+skipped. Similarity scores rank photos for the given query.
 
 ## Phase 2 (scripts/, phototools/ingest|sync|verify)
 
@@ -142,7 +154,7 @@ All dry-run by default; `--apply` writes. Never delete or overwrite, no `rsync -
 
 - `scripts/ingest.sh SRC --root master [--apply]` copies new media into `ROOT/YYYY/YYYY-Qn Dump/` under the original name, skipping hashes already indexed.
 - `scripts/sync.sh --from master --to euisuh|t7 [--apply]` copies missing files only; conflicts and extras are reported, never touched. For t7 the sparsebundle is skipped.
-- `scripts/verify_monthly.sh` compares the three drives and hash-samples files; HTML report in `reports/`.
+- `scripts/verify_monthly.sh` compares the three drives and hash-samples files. It exits nonzero when a backup is missing any baseline file or a sampled hash differs. HTML report in `reports/`.
 - `scripts/enrich_yearly.sh` re-runs dump, index, tag, report. `scheduling/*.plist.example` are launchd examples, not installed.
 - Phase 3: `KMP_DUPLICATE_LIB_OK=TRUE python3 -m phototools.scene --db index/photos.db --root ROOT` writes `scene:*` tags with `src=ml`; resumable via `photos.db.scene_done`.
 - Paths: the master library is `<master>/98_photo`; `_index/` on each drive holds `VOLUME_ID`, a `photos.db` snapshot and `tags.csv`.

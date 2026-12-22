@@ -87,6 +87,61 @@ class Union(unittest.TestCase):
                 self.put(v, rel, data)
         self.assertEqual(self.run_union(vols)["actions"], [])
 
+    def test_union_rejects_symlinked_metadata(self):
+        victim = self.base / "unrelated"
+        victim.mkdir()
+        cache = victim / "cache.csv"
+        cache.write_bytes(b"untouched")
+        root = self.r["master"]
+        metadata = root / "_index/union"
+        metadata.mkdir()
+        link = metadata / "cache.csv"
+        link.symlink_to(cache)
+        with self.assertRaisesRegex(ValueError, "at least two reachable"):
+            self.run_union(["master", "t7"], apply=False)
+        link.unlink()
+        metadata.rmdir()
+        metadata.symlink_to(victim, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "at least two reachable"):
+            self.run_union(["master", "t7"], apply=True)
+        self.assertEqual(cache.read_bytes(), b"untouched")
+
+    def test_cache_reset_refuses_symlink_created_after_commit(self):
+        victim = self.base / "unrelated.csv"
+        victim.write_bytes(b"untouched")
+        cache = self.r["master"] / "_index/union/cache.csv"
+        commit = union.commit
+
+        def swap_cache(*args):
+            commit(*args)
+            cache.unlink()
+            cache.symlink_to(victim)
+
+        with patch.object(union, "commit", side_effect=swap_cache), self.assertRaises(OSError):
+            self.run_union(["master", "t7"])
+        self.assertEqual(victim.read_bytes(), b"untouched")
+
+    def test_replay_move_chain_checks_final_placement(self):
+        self.baseline(["master", "euisuh", "t7"], {"a.jpg": A})
+        for old, new in (("a.jpg", "b.jpg"), ("b.jpg", "c.jpg")):
+            self.mv("master", old, new)
+            self.run_union(["master", "euisuh"])
+        vols = ["master", "t7"]
+        self.run_union(vols)
+        self.assertEqual(self.tree("t7"), {"c.jpg": sha(A)})
+        self.assertEqual([r["t7"] for r in self.ledger("t7")], ["done", "done"])
+        self.assertEqual(self.run_union(vols)["actions"], [])
+
+    def test_delete_refuses_path_alias_and_hardlink_keeper(self):
+        original = self.put("master", "a.jpg", A)
+        os.link(original, original.with_name("hardlink.jpg"))
+        for keeper in ("./a.jpg", "hardlink.jpg"):
+            with self.subTest(keeper=keeper):
+                plan = self.csv_plan("path,keeper", ("a.jpg", keeper))
+                self.assertEqual(self.quiet(ledger.delete, plan, True), 1)
+        self.assertTrue(original.is_file())
+        self.assertEqual(self.ledger("master"), [])
+
     # 1
     def test_01_new_on_t7_and_master_reach_every_volume(self):
         self.put("t7", "2025/2025-Q1 Dump/a.jpg", A)

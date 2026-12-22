@@ -120,9 +120,10 @@ def main(argv=None):
                 for record in records:
                     record.update(rel=record["rel_nfc"], cities=cities, neighbour_hours=cfg["tagging"]["neighbour_hours"])
                     record["tags"] = rules.tags_for(record, rules.folder_hints(record["rel"], places), [])
+                neighbours = rules.GPSNeighbours(records)
                 with connection:
                     for record in records:
-                        tags = rules.tags_for(record, rules.folder_hints(record["rel"], places), records)
+                        tags = rules.tags_for(record, rules.folder_hints(record["rel"], places), neighbours)
                         db.save_tags(connection, record["id"], tags)
                 print(len(records))
             elif args.command == "group":

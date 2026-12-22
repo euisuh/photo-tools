@@ -95,17 +95,50 @@ def probe(name, root, tick):
     root = check_root(root)
     os.listdir(root)
     tick()
+    for directory in (root / IDX, udir(root), udir(root) / "reports"):
+        if directory.is_symlink():
+            raise ValueError(f"Symlinked union metadata: {directory}")
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.is_symlink():
+                    raise ValueError(f"Symlinked union metadata: {path}")
     fields = config.volume_id(root)  # requires name= and uuid=
     if fields["name"] != name:
         raise ValueError(f"{root / IDX / 'VOLUME_ID'} says name={fields['name']!r}, expected {name!r}")
     return root, fields
 
 
+def metadata_open(path, mode, **kwargs):
+    """Open union metadata without following symlinks in any component."""
+    def opener(_, flags):
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(path.anchor, directory_flags)
+        try:
+            for part in path.parts[1:-1]:
+                child = os.open(part, directory_flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return os.open(path.name, flags | os.O_NOFOLLOW, 0o666, dir_fd=parent)
+        finally:
+            os.close(parent)
+
+    return open(path, mode, encoding="utf-8", opener=opener, **kwargs)
+
+
+def read_metadata(path):
+    try:
+        with metadata_open(path, "r") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return ""
+
+
 def read_csv(path):
-    if not path.exists():
+    try:
+        with metadata_open(path, "r", newline="") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
         return []
-    with path.open(newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
 
 
 def state_row(rel, sha, size, mtime_ns, ino):
@@ -145,7 +178,7 @@ def scan(name, root, cache_path, skip, tick):
         print(f"warning: {name}: {len(todo)} of {len(files)} files ({total / 1e9:.1f} GB) not in sha cache; "
               f"hashing them all (resumable via {cache_path})")
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with cache_path.open("a", newline="", encoding="utf-8") as f:
+    with metadata_open(cache_path, "a", newline="") as f:
         w = csv.DictWriter(f, FILES["state"][1])
         if f.tell() == 0:
             w.writeheader()
@@ -413,7 +446,7 @@ def plan_copies(vols, views, ledger, out, dead=()):
 def save(path, plan):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
+    with metadata_open(tmp, "w") as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)
         f.flush()
         os.fsync(f.fileno())
@@ -447,7 +480,7 @@ def read_journal(path, uuid, notes=None):
     """(rel, sha) -> last record of this drive (uuid). Apply appends a record before it creates a
     destination. Records of another uuid are ignored and reported."""
     out, foreign = {}, 0
-    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else ():
+    for line in read_metadata(path).splitlines():
         try:
             rec = json.loads(line)
             if rec.get("uuid") != uuid:
@@ -476,7 +509,11 @@ def resume(roots, idents, apply, notes):
     suspect = {}
     for v, root in roots.items():
         last, uuid = udir(root) / "plan.json", idents[v]["uuid"]
-        old = json.loads(last.read_text(encoding="utf-8")) if last.exists() else {"complete": True, "uuid": uuid}
+        try:
+            with metadata_open(last, "r") as stream:
+                old = json.load(stream)
+        except FileNotFoundError:
+            continue
         if old.get("uuid") != uuid:
             notes.append(f"{v}: ignored {last}: written for drive uuid {old.get('uuid')}, this drive is {uuid}")
             continue
@@ -569,7 +606,7 @@ def apply_plan(roots, idents, views, plan, out, ledger):
 
     def note(a, **rec):  # durable, on the destination drive, before the destination exists or gets data
         if a["vol"] not in journals:
-            journals[a["vol"]] = (udir(roots[a["vol"]]) / "journal.jsonl").open("a", encoding="utf-8")
+            journals[a["vol"]] = metadata_open(udir(roots[a["vol"]]) / "journal.jsonl", "a")
         jf = journals[a["vol"]]
         jf.write(json.dumps({"uuid": idents[a["vol"]]["uuid"], "rel": a["rel"], "sha": a["sha"], **rec},
                             ensure_ascii=False) + "\n")
@@ -605,7 +642,8 @@ def apply_plan(roots, idents, views, plan, out, ledger):
                     old.parent.rmdir()  # only succeeds when empty
                 except OSError:
                     pass
-                if fold(a["rel"]) in view.held:  # a later retire of this destination already dropped it
+                held = view.held.get(fold(a["rel"]))
+                if held and held[1] == a["sha"]:
                     view.restat(a["rel"], new)
             else:
                 src, dst = target_path(roots[a["src_vol"]], a["src_rel"]), target_path(root, a["rel"])
@@ -634,10 +672,16 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
     """Only after every action succeeded. The ledger goes first on every volume, so a crash
     before state.csv advances re-detects the same moves, which `detect` recognises."""
     done = [a for a in plan["actions"] if a["status"] == "done"]
-    retired = {(a["vol"], fold(a["rel"])) for a in done if a["kind"] == "retire"}
+    final = {}
     for a in done:
-        if a["kind"] == "retire" or (a["vol"], fold(a["rel"])) in retired:
-            continue
+        key = a["vol"], fold(a["rel"])
+        if a["kind"] == "move":
+            final.pop((a["vol"], fold(a["src_rel"])), None)
+        if a["kind"] == "retire":
+            final.pop(key, None)
+        else:
+            final[key] = a
+    for a in final.values():
         p = target_path(roots[a["vol"]], a["rel"])
         if not p.is_file() or p.stat().st_size != a["size"]:
             raise OSError(f"post-apply check failed on {a['vol']}: {a['rel']}")
@@ -795,8 +839,9 @@ def union(cfg, names=None, apply=False, timeout=60):
         plan["complete"] = True
         save_plans(roots, idents, plan)
         for v in vols:  # every proof is resolved and state.csv now holds every hash
-            (udir(roots[v]) / "journal.jsonl").write_text("")
-            (udir(roots[v]) / "cache.csv").write_text("")
+            for name in ("journal.jsonl", "cache.csv"):
+                with metadata_open(udir(roots[v]) / name, "w"):
+                    pass
         report(page, vols, out, plan)
         if "master" in vols:  # a copy of the report travels with the drives
             (udir(roots["master"]) / "reports").mkdir(parents=True, exist_ok=True)

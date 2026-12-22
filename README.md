@@ -28,7 +28,7 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 ```sh
 git clone https://github.com/euisuh/photo-tools.git
 cd photo-tools
-python3 -m unittest discover        # 141 tests, temp dirs only
+python3 -m unittest discover -v     # Temp dirs only
 ```
 
 Requirements: Python 3.11 or newer (tested here on 3.14 on macOS), and `exiftool` on the PATH for EXIF reading and orientation edits. No pip packages. Optionally a GeoNames `cities15000.txt` for GPS-to-place lookup; nothing downloads it for you (set the path in `config.toml`).
@@ -66,21 +66,36 @@ With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset: volumes are found under
 
 Checked against the code and tests:
 
-- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report.
+- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata.
 - Library media is never overwritten. Copies reserve the destination exclusively; if a different file already sits at the path, the incoming copy gets a distinct name (`name__from-<drive>-<sha8>.ext`) and both are kept. Moves refuse to replace an existing path.
 - Library media is never unlinked. The `os.unlink` calls that remain are: the old name after a verified move (the new name was re-hashed first), and ingest `--delete-source`, which removes a card file only after its copy, or an identical library file, was re-hashed. Deleting and replacing go to `_index/quarantine/`.
-- A file deleted by hand on one drive comes back on the next union sync. Deleting on purpose goes through `ledger-delete`, which needs a plan file and a keeper copy.
+- A file deleted by hand on one drive comes back on the next union sync. Deleting on purpose goes through `ledger-delete`, which needs a plan file and a keeper copy with a different file identity.
 - Files are moved, though: `regroup` renames folders on the master, and `ledger-delete`, `ledger-replace` and `orient-apply` relocate the old file into quarantine. Each is logged and has an undo (`regroup undo`, `ledger-restore`, `orient-apply --undo`).
 - `*.sparsebundle`, `*.h265`, `._*`, `.DS_Store` and `_index` are skipped.
 - The test suite works on temp directories only and does not scan `/Volumes`.
 
 None of this replaces a backup that these tools do not touch.
 
+## Offline photo search
+
+Search a folder with a text query such as “a snowy mountain at sunset.” Install
+the optional `torch`, `Pillow` and `transformers` packages and supply a local
+CLIP checkpoint directory containing weights, config, and tokenizer files.
+
+```sh
+python3 -m phototools.search --root /path/to/photos --model /path/to/clip-checkpoint --limit 10 "a snowy mountain at sunset"
+```
+
+Search loads the model from disk and prints ranked JSON lines with relative
+paths and cosine similarity scores. It scans photos for each query and does
+not write a photo index. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
+for model and format details.
+
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `phototools/` | The package: `ingest`, `sync`, `union`, `regroup`, `ledger`, `orient_fix`, `verify`, plus the tagging and inventory modules (`exif`, `rules`, `geo`, `db`, `group`, `hashing`, `cli`) |
+| `phototools/` | The package: `ingest`, `sync`, `union`, `regroup`, `ledger`, `orient_fix`, `verify`, `search`, plus the tagging and inventory modules (`exif`, `rules`, `geo`, `db`, `group`, `hashing`, `cli`) |
 | `scripts/` | Shell wrappers (`ingest.sh`, `sync.sh`, `regroup.sh`, `verify_monthly.sh`, `enrich_yearly.sh`) |
 | `scheduling/` | Example launchd plists, not installed by anything |
 | `config.toml`, `places.csv` | Thresholds and the folder-name-to-place table |
@@ -96,9 +111,9 @@ This is a personal tool that works on my library. It is not packaged, versioned 
 - Built for three named drives: `master` (APFS, the index authority), `t7` and `euisuh` (exFAT). Those names are fixed in the code, `euisuh` being my username. More or differently named drives need code changes.
 - Tested only on macOS. The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
 - The place table `places.csv`, the group folder suffix `그룹`, the `KakaoTalk` filename handling and the orientation review page are Korean-oriented. The thresholds in `config.toml` are tuned to my photo habits.
-- `phototools/orient.py`, `orient_apply.py` and `scene.py` are earlier experiments with hard-coded volume paths at the top of each file. Use `orient-review` and `orient-apply` instead. `scene.py` (CLIP tags) needs extra packages that are not listed anywhere.
+- `phototools/orient.py` and `orient_apply.py` are earlier experiments with hard-coded volume paths. Use `orient-review` and `orient-apply` for orientation edits.
 - The paths in `config.toml` assume `~/Documents/photo-tools`. Change `[paths]` if you put it elsewhere.
-- The tests ran green on 2026-12-16 (141 tests, Python 3.14.7, macOS). They emit some unclosed-SQLite-connection warnings that I have not cleaned up.
+- Tests may emit unclosed SQLite connection warnings. The orientation export regression runs when Node.js is on PATH.
 - No lint or type checking is configured.
 
 ## License
