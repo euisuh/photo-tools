@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from .config import EXTS, media_files, nfc, safe_output
+from .metadata import metadata_open
 
 
 def timestamp(value):
@@ -53,17 +54,22 @@ def normalize(raw, root):
             "model": raw.get("Model"), "w": raw.get("ImageWidth"), "h": raw.get("ImageHeight")}
 
 
-def dump(root, out_jsonl, batch=500):
+def dump(root, out_jsonl, batch=500, *, roots=()):
     if batch < 1:
         raise ValueError("batch must be positive")
     root = Path(root).resolve()
-    out = safe_output(out_jsonl, [root])
+    out = Path(out_jsonl).expanduser().absolute()
+    if any(path.is_symlink() for path in (out, *out.parents)):
+        raise ValueError(f"Symlinked EXIF output: {out}")
+    safe_output(out, [root, *roots])
     done = set()
-    if out.exists():
-        with out.open(encoding="utf-8") as stream:
+    try:
+        with metadata_open(out, "r") as stream:
             for line in stream:
                 raw = json.loads(line)
                 done.add(normalize(raw, root)["rel"])
+    except FileNotFoundError:
+        pass
     pending = [p for p in media_files(root) if nfc(p.relative_to(root).as_posix()) not in done]
     if not pending:
         return 0
@@ -79,7 +85,7 @@ def dump(root, out_jsonl, batch=500):
         for raw in records:
             if normalize(raw, root)["rel"] not in allowed:  # per-file Error records are kept, not fatal
                 raise ValueError("Unexpected or failed EXIF record")
-        with out.open("a", encoding="utf-8") as stream:
+        with metadata_open(out, "a") as stream:
             for raw in records:
                 stream.write(json.dumps(raw, ensure_ascii=False) + "\n")
                 count += 1

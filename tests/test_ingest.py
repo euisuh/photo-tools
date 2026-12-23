@@ -80,6 +80,27 @@ class Ingest(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), source.read_bytes())
         self.assertEqual(list((self.root / "_index/ingest_tmp").iterdir()), [])
 
+    def test_delete_source_keeps_file_when_destination_directory_fsync_fails(self):
+        source = self.put(self.src, "a.jpg", b"photo")
+        real_fsync = os.fsync
+        directories = []
+
+        def fsync(fd):
+            ino = os.fstat(fd).st_ino
+            if self.root.stat().st_ino == ino:
+                directories.append(ino)
+                self.assertTrue(source.exists())
+                raise OSError("destination directory fsync failed")
+            real_fsync(fd)
+
+        with patch.object(ingest.os, "fsync", side_effect=fsync):
+            code, output = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(directories), 1)
+        self.assertIn("destination directory fsync failed", output)
+        self.assertEqual(source.read_bytes(), b"photo")
+        self.assertEqual(next(self.root.rglob("a.jpg")).read_bytes(), b"photo")
+
     def test_source_replaced_during_proof_drive_validation_is_kept(self):
         source = self.put(self.src, "a.jpg", b"original")
         original = ingest.config.require_approved

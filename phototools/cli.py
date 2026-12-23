@@ -108,8 +108,8 @@ def main(argv=None):
         roots = list(cfg["roots"].values())
         root = cfg["roots"][args.root]
         if args.command == "dump":
-            out = config.safe_output(args.jsonl or root / "_index" / "exif.jsonl", roots)
-            print(exif.dump(root, out, args.batch))
+            out = args.jsonl or root / "_index" / "exif.jsonl"
+            print(exif.dump(root, out, args.batch, roots=roots))
             return 0
         connection = db.connect(cfg["paths"]["index_db"], roots)
         db.remember_roots(connection, cfg["roots"], cfg["volume_ids"])

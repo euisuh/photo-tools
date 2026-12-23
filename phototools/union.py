@@ -316,12 +316,27 @@ def replay(vols, views, ledger, out, dead):
     for r in ledger:
         if r["op"] == "move":
             rivals.setdefault((r["sha256"], fold(r["old_rel"])), []).append(r)
+    # Walk confirmed history backwards so a replacement can use the final bytes
+    # even when the intermediate version ceased to exist after a rename.
+    future, across_moves = {}, {}
+    for r in reversed(ledger):
+        op, origin, sha = r["op"], r["origin"], r["sha256"]
+        if op not in ("move", "replace") or r.get(origin) != "done":
+            continue
+        if op == "replace" and dead.get((fold(r["old_rel"]), sha)) is not r:
+            continue
+        next_sha = r["new_sha256"] if op == "replace" else sha
+        terminal, moved = future.get((origin, fold(r["new_rel"]), next_sha), (next_sha, False))
+        if op == "move" or moved:
+            across_moves[id(r)] = terminal
+        future[(origin, fold(r["old_rel"]), sha)] = terminal, op == "move" or moved
     for r in ledger:
         if r["op"] == "replace":
-            replay_tombstones(vols, views, [r], out, dead)
+            replay_tombstones(vols, views, [r], out, dead, across_moves.get(id(r)))
         if r["op"] != "move":
             continue
         sha = r["sha256"]
+        versions = (sha, across_moves.get(id(r), sha))
         for v in vols:
             if v == r["origin"] or r.get(v) in ("done", "absent"):
                 continue
@@ -330,14 +345,14 @@ def replay(vols, views, ledger, out, dead):
             beaten = any(x is not r and x["origin"] != v and x.get(v) not in ("done", "absent") and rank[id(x)] < rank[id(r)]
                          for x in rivals[(sha, fold(r["old_rel"]))])
             o, n = view.held.get(fold(r["old_rel"])), view.held.get(fold(r["new_rel"]))
-            if n and n[1] == sha:
+            if n and n[1] in versions:
                 r[v] = "done"
-            elif not beaten and o and o[1] == sha and not n and not bad_name(r["new_rel"]):
+            elif not beaten and o and o[1] in versions and not n and not bad_name(r["new_rel"]):
                 view.drop(o[0])
-                view.add(r["new_rel"], sha, *o[2:])
+                view.add(r["new_rel"], o[1], *o[2:])
                 out["actions"].append({"kind": "move", "vol": v, "row": [r["origin"], int(r["seq"])],
                                        "src_rel": o[0], "rel": r["new_rel"],
-                                       "sha": sha, "size": o[2], "status": "pending"})
+                                       "sha": o[1], "size": o[2], "status": "pending"})
                 r[v] = "done"  # committed only if apply succeeds
             elif not beaten and not o and not n and not view.shas.get(sha):
                 r[v] = "absent"  # never had it: the copy step places it at new_rel
@@ -364,7 +379,7 @@ def tombstones(ledger):
     return dead
 
 
-def replay_tombstones(vols, views, ledger, out, dead):
+def replay_tombstones(vols, views, ledger, out, dead, renamed_sha=None):
     """Plan the given delete/replace rows on every plugged volume. Cell `done` = nothing left to do there;
     `conflict` = refused (retried every run); empty = pending (no source plugged now).
     Replace actions go into out["actions"] now (before plan_copies, so the new version lands at the
@@ -389,7 +404,7 @@ def replay_tombstones(vols, views, ledger, out, dead):
             continue
         path, sha, new = r["old_rel"], r["sha256"], r["new_sha256"]
         if r["op"] == "replace":
-            new = current(r)
+            new = renamed_sha or current(r)
         for v in vols:  # no skip on `done`: the state of the drive decides, so a stale file that reappears is handled again
             view = views[v]
             o = view.held.get(fold(path))
@@ -405,7 +420,8 @@ def replay_tombstones(vols, views, ledger, out, dead):
                     retire.append(({"kind": "retire", "vol": v, "rel": o[0], "src_rel": o[0], "sha": sha, "size": o[2],
                                     "row": [r["origin"], int(r["seq"])], "status": "pending"}, o))
                     r[v] = "done"  # committed only if apply succeeds
-            elif not o or o[1] == new or o[1] == r["new_sha256"] and dead.get((fold(path), o[1])):
+            elif (not o or o[1] == new
+                  or o[1] == r["new_sha256"] and (renamed_sha or dead.get((fold(path), o[1])))):
                 r[v] = "done"  # (a middle version is the next row's business)  # nothing to replace; the copy step brings the new version if missing
             elif o[1] != sha:
                 r[v] = "conflict"

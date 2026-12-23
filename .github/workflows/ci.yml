@@ -27,9 +27,17 @@ jobs:
           exiftool -ver
       - name: Build wheel
         run: python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+      - name: Smoke-test installed wheel
+        run: |
+          python -m pip install "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP"
+          phototools --help
+          phototools sync --help
       - name: Unit tests
         run: python -m unittest discover -v
       - name: Open preservation fixtures
         run: python fixtures/preservation/run.py
       - name: Crash recovery benchmark
-        run: python -m fixtures.preservation.faults
+        run: |
+          python -m fixtures.preservation.faults
+          python -m fixtures.preservation.faults --seed 2026 --seed 17

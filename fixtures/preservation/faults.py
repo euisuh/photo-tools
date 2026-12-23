@@ -1,9 +1,10 @@
-"""Benchmark deterministic archive crash recovery using temporary archives."""
+"""Benchmark reproducible archive crash recovery using temporary archives."""
 
 import argparse
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,28 @@ def crash_apply(scenario, config, call):
                 os._exit(CRASH)
 
         with patch.object(union, "wr", interrupt):
+            return sync.main(["--config", config, "--union", "--apply"])
+
+    if scenario == "journal-fsync":
+        remaining = int(call)
+        journal_fds = set()
+        open_metadata, fsync = union.metadata_open, os.fsync
+
+        def track_journal(path, mode, *args, **kwargs):
+            stream = open_metadata(path, mode, *args, **kwargs)
+            if path.name == "journal.jsonl" and mode == "a":
+                journal_fds.add(stream.fileno())
+            return stream
+
+        def interrupt(fd):
+            nonlocal remaining
+            fsync(fd)
+            if fd in journal_fds:
+                remaining -= 1
+                if remaining == 0:
+                    os._exit(CRASH)
+
+        with patch.object(union, "metadata_open", track_journal), patch.object(os, "fsync", interrupt):
             return sync.main(["--config", config, "--union", "--apply"])
 
     def partial_copy(source, target, on_open=None):
@@ -131,10 +154,74 @@ def benchmark(scenario, call=1):
         return failed, recovery
 
 
+def seeded_convergence(seed):
+    rng = random.Random(seed)
+    names = ["master", "t7", "euisuh"]
+    rng.shuffle(names)
+    online = rng.choice(["t7", "euisuh"])
+    fault, count = rng.choice([("ledger-commit", 12), ("journal-fsync", 8)])
+    call = rng.randint(1, count)
+    old, new, keeper, retired = (f"{rng.randrange(10000)}/{name}.jpg" for name in
+                                 ("old", "new", "keeper", "retired"))
+    original, edited = (rng.randbytes(32).hex() for _ in range(2))
+    with tempfile.TemporaryDirectory(prefix="photo-convergence-") as folder:
+        base = Path(folder).resolve()
+        roots = {v: base / "volumes" / v / "98_photo" for v in names}
+        master = roots["master"]
+        initial = {old: original, keeper: original, retired: original}
+        for name, root in roots.items():
+            populate(root, initial if name == "master" else {})
+            (root / "_index").mkdir()
+            (root / "_index/VOLUME_ID").write_text(f"name={name}\nuuid=seed-{name}\n", encoding="utf-8")
+        config = base / "config.toml"
+        config.write_text(f'[discovery]\nvolumes_dir = "{base / "volumes"}"\n[paths]\n'
+                          f'index_db = "{base / "photos.db"}"\n[approved_volumes]\n'
+                          + "".join(f'{v} = "seed-{v}"\n' for v in names), encoding="utf-8")
+        cli = [sys.executable, "-m", "phototools", "--config", str(config)]
+        apply = cli + ["sync", "--union", "--apply"]
+        run_checked(apply)
+        plan = base / "plan.csv"
+        plan.write_text(f"path,keeper\n{old},{keeper}\n{retired},{keeper}\n", encoding="utf-8")
+        run_checked(cli + ["ledger-delete", "--plan", str(plan), "--apply"])
+        run_checked(apply + ["--volumes", f"master,{online}"])
+        before = union.digest(master / keeper)
+        run_checked(cli + ["ledger-restore", "--path", old, "--sha256", before, "--apply"])
+        run_checked(apply + ["--volumes", f"master,{online}"])
+        (master / old).write_text(edited, encoding="utf-8")
+        after = union.digest(master / old)
+        plan.write_text(f"path,old_sha256,new_sha256\n{old},{before},{after}\n", encoding="utf-8")
+        run_checked(cli + ["ledger-replace", "--plan", str(plan), "--apply"])
+        (master / new).parent.mkdir(exist_ok=True)
+        (master / old).rename(master / new)
+        failed = run_checked([sys.executable, "-c",
+                              "import sys; from fixtures.preservation.faults import crash_apply; "
+                              "sys.exit(crash_apply(*sys.argv[1:]))", fault, str(config), str(call)], CRASH)
+        for root in roots.values():
+            (root / "_index/orient.lock").unlink(missing_ok=True)
+        recovery = run_checked(apply)
+        run_checked(apply)
+        for name, root in roots.items():
+            plan_data = json.loads((union.udir(root) / "plan.json").read_text(encoding="utf-8"))
+            actual = contents(root)
+            if actual != {new: edited, keeper: original} or not plan_data["complete"] or plan_data["actions"]:
+                raise AssertionError(f"seed {seed}, {name}: archive did not converge: {actual}, {plan_data}")
+            quarantine = root / "_index/quarantine"
+            if original not in [p.read_text(encoding="utf-8") for p in quarantine.iterdir()]:
+                raise AssertionError(f"seed {seed}, {name}: retired bytes missing from quarantine")
+        print(f"PASS seed {seed} ({fault} {call}/{count}): interrupted {failed:.3f}s, recovery {recovery:.3f}s")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario", choices=SCENARIOS, nargs="?")
+    parser.add_argument("--seed", type=int, action="append", help="run the three-drive convergence scenario; repeat for more seeds")
     args = parser.parse_args()
+    if args.seed:
+        if args.scenario:
+            parser.error("choose a scenario or --seed")
+        for seed in args.seed:
+            seeded_convergence(seed)
+        return 0
     for scenario in (args.scenario,) if args.scenario else SCENARIOS:
         # Two drives, two ledger writes and three inventory bookkeeping writes per drive.
         for call in range(1, 9 if scenario == "ledger-commit" else 2):

@@ -974,6 +974,50 @@ class Union(unittest.TestCase):
         self.assertEqual(self.quarantined("t7"), [f"{sha(A)[:8]}_p.jpg"])
         self.assertEqual(self.run_union(["master", "t7"])["actions"], [])
 
+    def test_offline_drive_replays_replacement_chain_across_rename(self):
+        old, new = "x/p.jpg", "y/p.jpg"
+        names = ["master", "t7", "euisuh"]
+        self.baseline(names, {old: A})
+        for rel, before, after in ((old, A, B), (new, B, N)):
+            self.put("master", rel, after)
+            plan = self.csv_plan("path,old_sha256,new_sha256", (rel, sha(before), sha(after)))
+            self.quiet(ledger.replace, plan, True)
+            if rel == old:
+                self.mv("master", old, new)
+                self.run_union(["master", "euisuh"])
+        result = self.run_union(names)
+        self.assertEqual(result["move_conflicts"], [])
+        for name in names:
+            self.assertEqual(self.tree(name), {new: sha(N)})
+        self.assertEqual(self.quarantined("t7"), [f"{sha(A)[:8]}_p.jpg"])
+        self.assertCountEqual(self.quarantined("euisuh"), [f"{sha(A)[:8]}_p.jpg", f"{sha(B)[:8]}_p.jpg"])
+        self.assertEqual(self.run_union(names)["actions"], [])
+
+    def test_restore_can_resume_on_either_side_of_the_move(self):
+        for after_move in (False, True):
+            with self.subTest(after_move=after_move):
+                old = f"d/{after_move}.jpg"
+                self.put("master", old, A)
+                self.put("master", "keeper.jpg", A)
+                self.quiet(ledger.delete, self.csv_plan("path,keeper", (old, "keeper.jpg")), True)
+                move = ledger.move_exclusive
+
+                def crash(source, dest, digest):
+                    if after_move:
+                        move(source, dest, digest)
+                    raise OSError("injected restore interruption")
+
+                with patch.object(ledger, "move_exclusive", side_effect=crash):
+                    with self.assertRaisesRegex(OSError, "injected restore interruption"):
+                        self.quiet(ledger.restore, old, sha(A), True)
+                self.assertNotIn((union.fold(old), sha(A)), union.tombstones(self.ledger("master")))
+                self.quiet(ledger.restore, old, sha(A), True)
+                self.assertEqual(self.tree("master")[old], sha(A))
+                rows = [r for r in self.ledger("master") if r["op"] == "restore" and r["old_rel"] == old]
+                self.assertEqual([r["master"] for r in rows], ["done"])
+        self.run_union(["master", "t7"])
+        self.assertEqual(self.tree("master"), self.tree("t7"))
+
     def test_seeded_ledger_histories_converge_after_partial_sync_and_crash(self):
         for seed in range(6):
             with self.subTest(seed=seed):

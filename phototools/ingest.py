@@ -236,6 +236,19 @@ def _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg)
                         elif file_identity(path.lstat()) != source_identity:
                             why = "source changed"
                         else:
+                            # Persist the copy and every directory entry that leads to it.
+                            with lib.open("rb") as stream:
+                                if file_identity(os.fstat(stream.fileno())) != file_identity(before):
+                                    raise OSError("library copy changed before fsync")
+                                os.fsync(stream.fileno())
+                            for directory in lib.parents:
+                                with directory_fd(directory) as entry:
+                                    os.fsync(entry)
+                                if directory == proof_root:
+                                    break
+                            config.require_approved(cfg, mounted[proof_root], config.volume_id(proof_root))
+                            if file_identity(lib.lstat()) != file_identity(before) or file_identity(path.lstat()) != source_identity:
+                                raise OSError("library copy or source changed during fsync")
                             os.unlink(path.name, dir_fd=parent)
             except FileNotFoundError as error:
                 why = f"library copy or source changed or missing ({error})"

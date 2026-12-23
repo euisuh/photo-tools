@@ -168,6 +168,25 @@ class PhotoToolsTests(unittest.TestCase):
             self.assertEqual(exif.dump(self.root, out), 1)
         self.assertEqual(len(out.read_text().splitlines()), 3)
 
+    def test_exif_dump_refuses_linked_outputs_before_reading(self):
+        self.file("a.jpg")
+        output = self.root / "_index"
+        output.mkdir()
+        outside = self.base / "outside"
+        outside.mkdir()
+        existing = outside / "log.jsonl"
+        existing.write_text("unchanged")
+        for name, target in (("linked.jsonl", existing), ("dangling.jsonl", outside / "new.jsonl"),
+                             ("folder", outside)):
+            (output / name).symlink_to(target)
+        with patch.object(exif, "read_batch") as read:
+            for rel in ("linked.jsonl", "dangling.jsonl", "folder/new.jsonl"):
+                with self.subTest(rel=rel), self.assertRaisesRegex(ValueError, "Symlinked EXIF output"):
+                    exif.dump(self.root, output / rel)
+            read.assert_not_called()
+        self.assertEqual(existing.read_text(), "unchanged")
+        self.assertFalse((outside / "new.jsonl").exists())
+
     def test_nfc_hash_resume_and_changed_file(self):
         rel = unicodedata.normalize("NFD", "여행/도하.jpg")
         path = self.file(rel, b"hello")
@@ -337,8 +356,8 @@ class PhotoToolsTests(unittest.TestCase):
                 connection.commit()
                 with patch.object(metadata.os, "open", track_open):
                     report(connection, self.root / "_index/review.html", [self.root])
-                with patch("phototools.exif.subprocess.run", return_value=type("Result", (), {"stdout": json.dumps([{"SourceFile": str(self.root / 'a.jpg')}])})()):
-                    exif.dump(self.root, self.root / "_index/exif.jsonl")
+                    with patch("phototools.exif.subprocess.run", return_value=type("Result", (), {"stdout": json.dumps([{"SourceFile": str(self.root / 'a.jpg')}])})()):
+                        exif.dump(self.root, self.root / "_index/exif.jsonl")
                 group.propose([{"taken_utc": "2025-01-01T00:00:00Z"}], 15)
             finally:
                 connection.close()

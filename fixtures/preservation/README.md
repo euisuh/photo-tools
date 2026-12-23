@@ -21,6 +21,7 @@ Run from the repository root on macOS or Linux with Python 3.11 or newer.
 ```sh
 python3 -m fixtures.preservation.faults
 python3 -m fixtures.preservation.faults move-before-unlink
+python3 -m fixtures.preservation.faults --seed 2026 --seed 42
 ```
 
 `partial-copy` exits the writer after the journal owns a four-byte partial
@@ -34,6 +35,14 @@ It then checks recovered paths and bytes on both drives and verifies that a
 second apply has no work. Times include Python startup and the full apply
 command. Use the same filesystem and Python version when comparing runs.
 Set `TMPDIR` to an empty test location on the filesystem you want to exercise.
+
+With `--seed`, the runner exercises a delete, a restore, an edit and a rename
+while one of three drives misses intermediate syncs. Each seed selects the
+online backup, fixture paths and bytes, and a crash position during journal
+fsync or ledger commit. Recovery must preserve the original bytes in
+quarantine, keep the distinct live placements, and leave the retired placement
+absent on all drives. The second apply must be a no-op. Repeat `--seed` for
+more histories.
 
 ## Use with another backup tool
 

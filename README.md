@@ -46,6 +46,7 @@ To develop from a checkout, run these gates from the repository root.
 python3 -m unittest discover -v
 python3 fixtures/preservation/run.py
 python3 -m fixtures.preservation.faults
+python3 -m fixtures.preservation.faults --seed 2026
 python3 -m pip wheel --no-deps --wheel-dir /tmp/photo-tools-wheels .
 ```
 
@@ -97,9 +98,10 @@ Checked against the code and tests:
 - Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata. Ingest, sync, regroup, ledger, and orientation writers share a per-drive lock. Metadata updates use exclusive temporary files and refuse hard-linked destinations.
 - Ingest verifies each copy under `_index/ingest_tmp/` before publishing it. A retry moves staging leftovers to `_index/quarantine/`. Publication requires hard links or macOS exclusive rename support on the target filesystem.
 - Library media is never overwritten. Copies reserve the destination exclusively; if a different file already sits at the path, the incoming copy gets a distinct name (`name__from-<drive>-<sha8>.ext`) and both are kept. Moves refuse to replace an existing path.
-- Library media is never unlinked. The `os.unlink` calls that remain are: the old name after a verified move (the new name was re-hashed first), and ingest `--delete-source`, which removes a card file only after its copy, or an identical library file, was re-hashed. Deleting and replacing go to `_index/quarantine/`.
+- Moves remove the old name only after re-hashing the new name. With ingest `--delete-source`, a card file is removed only after the verified library copy and its directory entries have been synced to disk. Deleting and replacing go to `_index/quarantine/`.
 - A file deleted by hand on one drive comes back on the next union sync. Deleting on purpose goes through `ledger-delete`, which needs a plan file and a keeper copy with a different file identity.
 - Files are moved, though: `regroup` renames folders on the master, and `ledger-delete`, `ledger-replace` and `orient-apply` relocate the old file into quarantine. Each is logged and has an undo (`regroup undo`, `ledger-restore`, `orient-apply --undo`).
+- Union sync follows recorded edit and rename history so a returning backup can replay it even if only the final edited version is available. If a restore is interrupted, rerun the same `ledger-restore` command to finish at the recorded destination.
 - `*.sparsebundle`, `*.h265`, `._*`, `.DS_Store` and `_index` are skipped.
 - Union reuses hashes when size, inode, mtime and ctime match. Use `sync --union --rehash` on filesystems with coarse change timestamps to hash every file.
 - Verification fails on missing baseline files, size mismatches, or sampled hash mismatches. Timestamp differences appear in the report.
@@ -125,7 +127,7 @@ for model and format details.
 ## Preservation fixtures
 
 Run `python3 fixtures/preservation/run.py` for six synthetic archive cases.
-Run `python3 -m fixtures.preservation.faults` to time recovery from an interrupted copy or move on temporary archives.
+Run `python3 -m fixtures.preservation.faults` to time recovery from an interrupted copy or move on temporary archives. Add `--seed 2026` to run a reproducible three-drive history with a disconnected backup and a crash during journal fsync or ledger commit.
 Other backup projects can run the same checks through a command adapter.
 See the [fixture format and adapter contract](fixtures/preservation/README.md).
 

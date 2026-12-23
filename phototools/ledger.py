@@ -8,10 +8,11 @@ Plan CSVs: delete `path,keeper[,sha256][,reason]`; replace `path,old_sha256,new_
 """
 
 import csv
-from . import config
+import os
 from pathlib import PurePosixPath
 import re
-from .metadata import writer_lock
+from . import config
+from .metadata import directory_fd, writer_lock
 from .regroup import IDX, now, rd, wr
 from .sync import check_root, digest, target_path
 from .union import copy_name, fold, move_exclusive, quarantine, tombstones
@@ -143,18 +144,41 @@ def restore(cfg, rel, sha, apply=False):
 def _restore(master, rel, sha, apply):
     ledger = rd(master, "ledger")
     row = tombstones(ledger).get((fold(rel), sha))
-    if not row or row["op"] != "delete":
-        raise ValueError(f"no active delete tombstone for {rel} {sha[:8]}")
     qdir = master / IDX / "quarantine"
     if not HEX.fullmatch(sha) or (master / IDX).is_symlink() or qdir.is_symlink():
         raise ValueError("Unsafe quarantine lookup")
+    previous = next((r for r in reversed(ledger) if r["origin"] == "master"
+                     and fold(r["old_rel"]) == fold(rel) and r["sha256"] == sha), None)
+    pending = previous if not row and previous and previous["op"] == "restore" and not previous["master"] else None
+    if pending:
+        dest = pending["new_rel"]
+        target = target_path(master, dest)
+        if target.exists():
+            if not target.is_file() or digest(target) != sha:
+                raise ValueError(f"pending restore destination has different content: {dest}")
+            print(f"{'RESTORE' if apply else 'WOULD RESTORE'} {dest} (already published)")
+            if apply:
+                pending["master"] = "done"
+                wr(master, "ledger", ledger)
+            return 0
+    elif row and row["op"] == "delete":
+        dest = rel if not target_path(master, rel).exists() else copy_name(rel, "restore", sha)
+        target = target_path(master, dest)
+        if target.exists():
+            raise FileExistsError(target)
+    else:
+        raise ValueError(f"no active delete tombstone for {rel} {sha[:8]}")
     found = [q for q in sorted(qdir.glob(f"{sha[:8]}_*")) if not q.is_symlink() and q.is_file() and digest(q) == sha] if qdir.is_dir() else []
     if not found:
         raise ValueError(f"{sha[:8]} not in the master's quarantine")
-    dest = rel if not target_path(master, rel).exists() else copy_name(rel, "restore", sha)
     print(f"{'RESTORE' if apply else 'WOULD RESTORE'} {found[0].name} -> {dest}")
     if apply:
-        move_exclusive(found[0], target_path(master, dest), sha)
-        add_row(ledger, "restore", rel, dest, sha, target_path(master, dest).stat().st_size, "done")
+        if not pending:
+            pending = add_row(ledger, "restore", rel, dest, sha, found[0].stat().st_size, "")
+            wr(master, "ledger", ledger)
+        with directory_fd(master / IDX) as index:
+            os.fsync(index)
+        move_exclusive(found[0], target, sha)
+        pending["master"] = "done"
         wr(master, "ledger", ledger)
     return 0
