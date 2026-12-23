@@ -70,6 +70,6 @@ jobs:
               df -PT "$TMPDIR"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          trap 'echo "```" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          trap 'echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"' EXIT
           python -m fixtures.preservation.faults 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
           python -m fixtures.preservation.faults --seed 2026 --seed 17 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
