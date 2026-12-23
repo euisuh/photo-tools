@@ -1,0 +1,5 @@
+
+[search]
+torch
+Pillow
+transformers

@@ -1,0 +1,2 @@
+[console_scripts]
+phototools = phototools.cli:main
