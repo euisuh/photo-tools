@@ -8,12 +8,8 @@ from pathlib import Path
 import shutil
 import sqlite3
 from . import config
+from .config import protected
 from .metadata import writer_lock
-
-
-def protected(path):
-    return any(p.casefold() in {"_index", ".ds_store"} or p.startswith("._")
-               or p.lower().endswith((".sparsebundle", ".h265")) for p in Path(path).parts)
 
 
 def check_root(root):
@@ -75,7 +71,18 @@ def digest(path, tick=None):
     return value.hexdigest()
 
 
-def copy_new(source, target, on_open=None):
+class HashingReader:
+    def __init__(self, stream, value):
+        self.stream = stream
+        self.value = value
+
+    def read(self, size=-1):
+        chunk = self.stream.read(size)
+        self.value.update(chunk)
+        return chunk
+
+
+def copy_new(source, target, on_open=None, *, source_hash=None):
     """Create target exclusively and write through that same fd; the target is never reopened by
     path, so nothing that appears there can be truncated. Failed copies remain for review.
     `on_open(stat)` runs after the reservation and before any data is written."""
@@ -83,7 +90,8 @@ def copy_new(source, target, on_open=None):
     with source.open("rb") as src, target.open("xb") as dst:
         if on_open:
             on_open(os.fstat(dst.fileno()))
-        shutil.copyfileobj(src, dst, 8 << 20)
+        reader = src if source_hash is None else HashingReader(src, source_hash)
+        shutil.copyfileobj(reader, dst, 8 << 20)
         dst.flush()
         os.fsync(dst.fileno())
     shutil.copystat(source, target)  # times/mode only; does not open the file

@@ -262,6 +262,23 @@ class PhotoToolsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             config.source_path(self.root, "../outside.jpg")
 
+    def test_output_rejects_quarantine_and_symlink_aliases(self):
+        original = self.file("_index/quarantine/a.jpg", b"preserved")
+        alias = self.root.parent / "report.html"
+        alias.symlink_to(original)
+        for target in (original, alias):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                config.safe_output(target, [self.root])
+        self.assertEqual(original.read_bytes(), b"preserved")
+
+    def test_media_files_skips_appledouble_and_special_files(self):
+        allowed = self.file("album/a.jpg", b"photo")
+        self.file("album/._a.jpg", b"sidecar")
+        self.file("album/._metadata/hidden.jpg", b"sidecar")
+        self.file("private.h265/hidden.jpg", b"protected")
+        os.mkfifo(self.root / "album" / "pipe.jpg")
+        self.assertEqual(list(config.media_files(self.root)), [allowed])
+
     def test_cli_all_commands_local_only(self):
         raw = json.loads((FIXTURES / "exif.json").read_text())
         for item in raw:

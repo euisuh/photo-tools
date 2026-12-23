@@ -1,5 +1,5 @@
 # photo-tools spec (Phase 0 tags + Phase 1 index)
-Target: Python 3.11+ stdlib only (tomllib, sqlite3, csv, json, hashlib, math, unicodedata, pathlib, subprocess, argparse, unittest). Must run on macOS and Windows (pathlib everywhere, no shell, no scipy/numpy). External binary allowed: `exiftool` only (called via subprocess, optional at test time: tests use JSON fixtures).
+Target: Python 3.11+ stdlib only (tomllib, sqlite3, csv, json, hashlib, math, unicodedata, pathlib, subprocess, argparse, unittest). Supported platform is macOS. External binary allowed: `exiftool` only (called via subprocess, optional at test time: tests use JSON fixtures).
 Layout (all new, in this dir): README.md, config.toml, places.csv, phototools/{__init__,config,geo,exif,rules,db,group,hashing,cli}.py, tests/, fixtures/.
 Hard rules (put them in README.md "Rules" section too): never write to photo roots in these tools except the `_index/` dir; never delete or overwrite media; no rsync --delete; h265 files and *.sparsebundle are never touched; all relpaths NFC-normalized for keys; euisuh is exFAT (2 s mtime granularity: compare mtime within 2 s).
 

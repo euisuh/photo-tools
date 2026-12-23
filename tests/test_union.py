@@ -840,6 +840,56 @@ class Union(unittest.TestCase):
         self.assertFalse((self.r["t7"] / "_index/quarantine").exists())
 
 
+    def test_copy_retries_after_source_with_stale_cache_is_corrupt(self):
+        self.baseline(["master", "t7"], {"photo.jpg": A})
+        path = self.r["master"] / "photo.jpg"
+        stamp = path.stat()
+        path.write_bytes(bytes([A[0] ^ 1]) + A[1:])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        # Simulate a media fault invisible to the OS metadata cache key, including ctime.
+        [row] = regroup.rd(self.r["master"], "state")
+        row["ctime_ns"] = path.stat().st_ctime_ns
+        regroup.wr(self.r["master"], "state", [row])
+        result = self.run_union(["master", "t7", "euisuh"])
+        [action] = result["actions"]
+        self.assertEqual((action["status"], action["src_vol"]), ("done", "t7"))
+        self.assertEqual(self.tree("euisuh"), {"photo.jpg": sha(A)})
+        self.assertEqual(regroup.rd(self.r["master"], "state"), [])
+        self.assertEqual(len(self.quarantined("euisuh")), 1)
+
+    def test_corrupt_only_source_leaves_unrelated_copy_and_invalidates_cache(self):
+        self.baseline(["master", "t7"], {"bad.jpg": A})
+        (self.r["t7"] / "bad.jpg").unlink()
+        path = self.r["master"] / "bad.jpg"
+        path.write_bytes(bytes([A[0] ^ 1]) + A[1:])
+        stamp = path.stat()
+        [cached] = regroup.rd(self.r["master"], "state")
+        cached.update(mtime_ns=stamp.st_mtime_ns, ctime_ns=stamp.st_ctime_ns)
+        regroup.wr(self.r["master"], "state", [cached])
+        self.put("master", "good.jpg", B)
+        result = self.run_union(["master", "t7"])
+        self.assertEqual([a["status"] for a in result["actions"]], ["changed", "done"])
+        self.assertIn("no source matches", result["unplaced"][0])
+        self.assertEqual(self.tree("t7"), {"good.jpg": sha(B)})
+        self.assertEqual([r["rel"] for r in regroup.rd(self.r["master"], "state")], ["good.jpg"])
+
+    def test_verify_accepts_synchronized_path_conflict(self):
+        self.put("master", "photo.jpg", A)
+        self.put("t7", "photo.jpg", B)
+        self.run_union(["master", "t7"])
+        code, report = self.run_cli("verify", "--roots", "master,t7", "--sample", "10")
+        self.assertEqual(code, 0, report)
+        self.assertIn("missing-content 0", report)
+
+    def test_move_keeps_original_when_destination_directory_sync_fails(self):
+        source = self.put("master", "original.jpg", A)
+        target = source.parent / "album" / "photo.jpg"
+        with patch.object(os, "fsync", side_effect=OSError("no directory sync")):
+            with self.assertRaisesRegex(OSError, "no directory sync"):
+                union.move_exclusive(source, target)
+        self.assertEqual(source.read_bytes(), A)
+        self.assertEqual(target.read_bytes(), A)
+
     # ledger: delete / replace / restore tombstones
     def csv_plan(self, head, *rows):
         plan = self.base / "plan.csv"
@@ -992,6 +1042,37 @@ class Union(unittest.TestCase):
         self.assertEqual(self.quarantined("t7"), [f"{sha(A)[:8]}_p.jpg"])
         self.assertCountEqual(self.quarantined("euisuh"), [f"{sha(A)[:8]}_p.jpg", f"{sha(B)[:8]}_p.jpg"])
         self.assertEqual(self.run_union(names)["actions"], [])
+
+    def test_offline_drive_replays_replacement_across_backup_rename(self):
+        old, new = "x/p.jpg", "y/p.jpg"
+        names = ["master", "t7", "euisuh"]
+        self.baseline(names, {old: A})
+        self.put("master", old, B)
+        with patch.object(ledger, "now", return_value="2026-12-24T10:00:00Z"):
+            self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", (old, sha(A), sha(B))), True)
+        self.run_union(["master", "t7"])
+        self.mv("t7", old, new)
+        with patch.object(union, "now", return_value="2026-12-24T05:00:00Z"):
+            self.run_union(["master", "t7"])
+        self.put("master", new, N)
+        with patch.object(ledger, "now", return_value="2026-12-24T01:00:00Z"):
+            self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", (new, sha(B), sha(N))), True)
+        self.run_union(names)
+        for name in names:
+            self.assertEqual(self.tree(name), {new: sha(N)})
+        self.assertEqual(self.run_union(names)["actions"], [])
+
+    def test_restore_uses_delete_receipt_and_keeps_other_quarantine_copy(self):
+        path = "d/p.jpg"
+        self.put("master", path, A)
+        self.put("master", "keeper.jpg", A)
+        q = self.r["master"] / "_index/quarantine" / f"{sha(A)[:8]}_p.jpg"
+        q.parent.mkdir()
+        q.write_bytes(A)
+        self.quiet(ledger.delete, self.csv_plan("path,keeper", (path, "keeper.jpg")), True)
+        self.quiet(ledger.restore, path, sha(A).upper(), True)
+        self.assertEqual(self.quarantined("master"), [q.name])
+        self.assertEqual(self.tree("master")[path], sha(A))
 
     def test_restore_can_resume_on_either_side_of_the_move(self):
         for after_move in (False, True):

@@ -63,3 +63,28 @@ ignores metadata, NFC-normalizes paths for comparison, and checks conflict
 cases by content so tools can use their own conflict filenames. Expected
 refusals must keep all original media in place. Each case runs in a fresh
 workspace.
+
+
+## Compare recovery with another tool
+
+```sh
+python3 -m fixtures.preservation.faults --adapter /absolute/path/to/adapter
+python3 -m fixtures.preservation.faults same-mtime-corruption --adapter /absolute/path/to/adapter
+```
+
+The runner appends the workspace path, scenario and phase to the adapter command.
+Use the generated volume roots and config described above. Each phase runs in
+the same temporary workspace, so the adapter can retain native metadata.
+
+- `partial-copy` calls the adapter with `interrupt` first. Interrupt a real
+  transfer after it has published four bytes at `volumes/t7/98_photo/trip/a.jpg`
+  and exit with status 86. During `recover`, retry normally and exit 0.
+  The runner checks both drives' paths and bytes and repeats recovery.
+- `same-mtime-corruption` calls `seed` first. Replicate the photo on both
+  drives and exit 0. The runner flips a byte on the master, restores its mtime
+  and mounts an empty third drive. During `recover`, preserve the original
+  bytes on the healthy backup and deliver them to the third drive. Exit 0.
+
+Use the same host and filesystem for timing comparisons. The corruption scenario
+holds size and mtime constant. The filesystem can still update ctime. The unit
+suite separately simulates corruption invisible to all cache metadata.

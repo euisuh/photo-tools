@@ -18,7 +18,8 @@ from .run import HERE, contents, populate
 CRASH = 86
 PHOTO = "complete synthetic photo"
 OLD, NEW = "trip/a.jpg", "album/a.jpg"
-SCENARIOS = ("partial-copy", "move-before-unlink", "ingest-partial", "ledger-commit")
+PORTABLE = ("partial-copy", "same-mtime-corruption")
+SCENARIOS = (*PORTABLE, "move-before-unlink", "ingest-partial", "ledger-commit")
 INGESTED = "2023/2023-Q4 Dump/a.jpg"  # populate uses a fixed November 2023 timestamp
 
 
@@ -73,7 +74,7 @@ def crash_apply(scenario, config, call):
         with patch.object(union, "metadata_open", track_journal), patch.object(os, "fsync", interrupt):
             return sync.main(["--config", config, "--union", "--apply"])
 
-    def partial_copy(source, target, on_open=None):
+    def partial_copy(source, target, on_open=None, *, source_hash=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         with source.open("rb") as original, target.open("xb") as partial:
             on_open(os.fstat(partial.fileno()))
@@ -98,7 +99,7 @@ def run_checked(command, expected=0):
     return perf_counter() - start
 
 
-def benchmark(scenario, call=1):
+def benchmark(scenario, call=1, adapter=None):
     with tempfile.TemporaryDirectory(prefix="photo-fault-") as folder:
         base = Path(folder).resolve()
         volumes = base / "volumes"
@@ -112,13 +113,33 @@ def benchmark(scenario, call=1):
                           f'index_db = "{(base / "photos.db").as_posix()}"\n'
                           '[approved_volumes]\nmaster = "fault-master"\nt7 = "fault-t7"\n', encoding="utf-8")
         apply = [sys.executable, "-m", "phototools.sync", "--config", str(config), "--union", "--apply"]
+        if adapter:
+            adapter = [*adapter, str(base), scenario]
+            apply = [*adapter, "recover"]
+        if scenario == "same-mtime-corruption":
+            seeded = run_checked([*adapter, "seed"] if adapter else apply)
+            if PHOTO not in contents(backup).values():
+                raise AssertionError("seed did not produce a healthy backup")
+            path = master / OLD
+            stamp = path.stat()
+            path.write_text("X" + PHOTO[1:], encoding="utf-8")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            fresh = volumes / "fresh" / "98_photo"
+            (fresh / "_index").mkdir(parents=True)
+            (fresh / "_index/VOLUME_ID").write_text("name=fresh\nuuid=fault-fresh\n", encoding="utf-8")
+            with config.open("a", encoding="utf-8") as stream:
+                stream.write('fresh = "fault-fresh"\n')
+            recovery = run_checked(apply)
+            if any(PHOTO not in contents(root).values() for root in (backup, fresh)):
+                raise AssertionError("recovery lost the healthy replica or failed to copy it to fresh")
+            return seeded, recovery
         if scenario == "ingest-partial":
             populate(base / "card", {"a.jpg": PHOTO})
         if scenario in ("move-before-unlink", "ledger-commit"):
             run_checked(apply)
             (master / NEW).parent.mkdir()
             (master / OLD).rename(master / NEW)
-        failed = run_checked([sys.executable, "-c",
+        failed = run_checked([*adapter, "interrupt"] if adapter else [sys.executable, "-c",
                               "import sys; from fixtures.preservation.faults import crash_apply; "
                               "sys.exit(crash_apply(*sys.argv[1:]))", scenario, str(config), str(call)], CRASH)
         interrupted = {
@@ -130,7 +151,7 @@ def benchmark(scenario, call=1):
         if contents(backup) != interrupted:
             raise AssertionError(f"unexpected interrupted layout: {contents(backup)}")
         # The child has exited and nobody else can be writing to these temporary archives.
-        for root in (master, backup):
+        for root in () if adapter else (master, backup):
             (root / "_index/orient.lock").unlink(missing_ok=True)
         recovery = 0
         if scenario == "ingest-partial":
@@ -147,7 +168,7 @@ def benchmark(scenario, call=1):
         if contents(master) != expected or contents(backup) != expected:
             raise AssertionError("recovery did not converge to the expected paths and bytes")
         run_checked(apply)
-        for root in (master, backup):
+        for root in () if adapter else (master, backup):
             plan = json.loads((union.udir(root) / "plan.json").read_text(encoding="utf-8"))
             if not plan["complete"] or plan["actions"] or contents(root) != expected:
                 raise AssertionError("post-recovery rerun was not a no-op")
@@ -215,19 +236,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario", choices=SCENARIOS, nargs="?")
     parser.add_argument("--seed", type=int, action="append", help="run the three-drive convergence scenario; repeat for more seeds")
+    parser.add_argument("--adapter", nargs=argparse.REMAINDER, help="Command receiving workspace, scenario and phase")
     args = parser.parse_args()
+    if args.adapter and (args.seed or args.scenario and args.scenario not in PORTABLE):
+        parser.error("external adapters support partial-copy and same-mtime-corruption")
     if args.seed:
         if args.scenario:
             parser.error("choose a scenario or --seed")
         for seed in args.seed:
             seeded_convergence(seed)
         return 0
-    for scenario in (args.scenario,) if args.scenario else SCENARIOS:
+    scenarios = PORTABLE if args.adapter else SCENARIOS
+    for scenario in (args.scenario,) if args.scenario else scenarios:
         # Two drives, two ledger writes and three inventory bookkeeping writes per drive.
         for call in range(1, 9 if scenario == "ledger-commit" else 2):
-            failed, recovery = benchmark(scenario, call)
+            initial, recovery = benchmark(scenario, call, args.adapter)
             label = f"{scenario} ({call}/8)" if scenario == "ledger-commit" else scenario
-            print(f"PASS {label}: interrupted {failed:.3f}s, recovery {recovery:.3f}s")
+            phase = "seed" if scenario == "same-mtime-corruption" else "interrupted"
+            print(f"PASS {label}: {phase} {initial:.3f}s, recovery {recovery:.3f}s")
     return 0
 
 

@@ -141,10 +141,24 @@ def load(path="config.toml"):
     return cfg
 
 
+def protected(path):
+    return any(p.casefold() in {"_index", ".ds_store"} or p.startswith("._")
+               or p.lower().endswith((".sparsebundle", ".h265")) for p in Path(path).parts)
+
+
 def safe_output(path, roots=()):
     """Allow local artifacts; inside photo roots only _index is writable."""
-    path = Path(path).expanduser().resolve()
-    if any(p.lower().endswith(".sparsebundle") for p in path.parts) or path.suffix.lower() == ".h265":
+    # Canonicalize macOS system aliases without accepting user-supplied symlinks.
+    path = Path(path).expanduser().absolute()
+    for alias in (Path("/tmp"), Path("/var")):
+        if path.is_relative_to(alias):
+            path = alias.resolve() / path.relative_to(alias)
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError("Symlinked output path")
+    path = path.resolve()
+    if (any(p.casefold().endswith((".sparsebundle", ".h265")) for p in path.parts)
+            or any(a.casefold() == "_index" and b.casefold() in {"quarantine", "quarantine_receipts"}
+                   for a, b in zip(path.parts, path.parts[1:]))):
         raise ValueError("Protected output path")
     for root in roots:
         root = Path(root).resolve()
@@ -156,11 +170,11 @@ def safe_output(path, roots=()):
 def media_files(root):
     root = Path(root).resolve()
     for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d.casefold() != "_index" and not d.lower().endswith(".sparsebundle")
+        dirs[:] = sorted(d for d in dirs if not protected(d)
                          and not (Path(directory) / d).is_symlink())
         for name in sorted(names):
             path = Path(directory) / name
-            if not path.is_symlink() and path.suffix.lower()[1:] in EXTS:
+            if not protected(name) and not path.is_symlink() and path.is_file() and path.suffix.lower()[1:] in EXTS:
                 yield path
 
 

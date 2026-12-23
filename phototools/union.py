@@ -23,6 +23,7 @@ from collections import deque
 from contextlib import ExitStack
 import csv
 import ctypes
+import hashlib
 import html
 import json
 import os
@@ -34,7 +35,7 @@ import threading
 import time
 from . import config
 from .config import guarded
-from .metadata import atomic_output, copy_metadata, metadata_open, writer_lock
+from .metadata import atomic_output, copy_metadata, directory_fd, metadata_open, writer_lock
 from .regroup import IDX, FILES, LEGACY_CELLS, now, rd, record_moves, wr
 from .sync import check_root, copy_new, digest, inventory, target_path
 
@@ -66,7 +67,14 @@ def bad_name(rel):
     return any(BAD_NAME.search(part) for part in PurePosixPath(rel).parts)
 
 
-def move_exclusive(old, new, sha=None, on_open=None, *, allow_copy=True):
+def rename_exclusive(old, new):
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    if rename(os.fsencode(old), os.fsencode(new), 0x4):  # RENAME_EXCL
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), new)
+
+
+def move_exclusive(old, new, sha=None, on_open=None, *, allow_copy=True, on_ready=None):
     """Move that can never replace `new`: a hard link fails if `new` exists; where links are
     unsupported (exFAT) an exclusive `xb` copy is made instead. The source goes only after
     the destination is proven to hold its bytes."""
@@ -80,13 +88,11 @@ def move_exclusive(old, new, sha=None, on_open=None, *, allow_copy=True):
         if not allow_copy:
             if sys.platform != "darwin":
                 raise
-            # macOS can publish on volumes without hard links via an exclusive rename.
-            rename = ctypes.CDLL(None, use_errno=True).renamex_np
-            if rename(os.fsencode(old), os.fsencode(new), 0x4):  # RENAME_EXCL
-                err = ctypes.get_errno()
-                raise OSError(err, os.strerror(err), new)
+            rename_exclusive(old, new)
             return
         copy_new(old, new, on_open)  # FileExistsError if new appeared
+    if on_ready is not None:
+        on_ready(new)
     finish_move(old, new, sha)
 
 
@@ -108,6 +114,13 @@ def finish_move(old, new, sha):
     shares the inode, so this also catches a write that raced the link)."""
     if not new.is_file() or digest(new) != sha or (not os.path.samefile(old, new) and digest(old) != sha):
         raise Changed(f"changed during sync, both kept: {old} / {new}")
+    # Sync new directories up to the common ancestor, including the entry for a newly created parent.
+    old, new = old.absolute(), new.absolute()
+    for directory in new.parents:
+        with directory_fd(directory) as fd:
+            os.fsync(fd)
+        if old.is_relative_to(directory):
+            break
     os.unlink(old)  # verified second name of the same bytes: the only removal in this module
 
 
@@ -316,21 +329,55 @@ def replay(vols, views, ledger, out, dead):
     for r in ledger:
         if r["op"] == "move":
             rivals.setdefault((r["sha256"], fold(r["old_rel"])), []).append(r)
-    # Walk confirmed history backwards so a replacement can use the final bytes
-    # even when the intermediate version ceased to exist after a rename.
-    future, across_moves = {}, {}
-    for r in reversed(ledger):
-        op, origin, sha = r["op"], r["origin"], r["sha256"]
-        if op not in ("move", "replace") or r.get(origin) != "done":
-            continue
-        if op == "replace" and dead.get((fold(r["old_rel"]), sha)) is not r:
-            continue
-        next_sha = r["new_sha256"] if op == "replace" else sha
-        terminal, moved = future.get((origin, fold(r["new_rel"]), next_sha), (next_sha, False))
-        if op == "move" or moved:
-            across_moves[id(r)] = terminal
-        future[(origin, fold(r["old_rel"]), sha)] = terminal, op == "move" or moved
+    # Link verified transitions by placement and content, even when clocks disagree.
+    transitions, replacements = {}, {}
     for r in ledger:
+        op, sha = r["op"], r["sha256"]
+        key = fold(r["old_rel"]), sha
+        if op == "replace" and key in dead and dead[key]["op"] == "replace" and r.get(r["origin"]) == "done":
+            replacements.setdefault(key, set()).add((fold(r["new_rel"]), r["new_sha256"]))
+            if len(replacements[key]) > 1:
+                raise ValueError(f"Ambiguous replacement history at {r['old_rel']}")
+        if r.get(r["origin"]) == "done" and (op == "move" or op == "replace" and dead.get(key) is r):
+            transitions.setdefault(key, []).append(r)
+    across_moves, predecessors = {}, {}
+    for r in ledger:
+        if r["op"] != "replace" or dead.get((fold(r["old_rel"]), r["sha256"])) is not r:
+            continue
+        chain, seen = [r], {id(r)}
+        while True:
+            tail = chain[-1]
+            sha = tail["new_sha256"] if tail["op"] == "replace" else tail["sha256"]
+            candidates = [n for n in transitions.get((fold(tail["new_rel"]), sha), ())
+                          if n["origin"] != tail["origin"] or int(n["seq"]) > int(tail["seq"])]
+            if not candidates:
+                break
+            if len(candidates) > 1:
+                raise ValueError(f"Ambiguous replacement history at {tail['new_rel']}")
+            nxt = candidates[0]
+            if id(nxt) in seen:
+                raise ValueError(f"Unresolved replacement cycle at {tail['new_rel']}")
+            seen.add(id(nxt))
+            chain.append(nxt)
+        if any(n["op"] == "move" for n in chain):
+            for n in chain:
+                across_moves[id(n)] = sha
+            for first, second in zip(chain, chain[1:]):
+                predecessors.setdefault(id(second), []).append(first)
+
+    ordered, visited = [], set()
+
+    def visit(r):
+        if id(r) in visited:
+            return
+        visited.add(id(r))
+        for first in predecessors.get(id(r), ()):
+            visit(first)
+        ordered.append(r)
+
+    for r in ledger:
+        visit(r)
+    for r in ordered:
         if r["op"] == "replace":
             replay_tombstones(vols, views, [r], out, dead, across_moves.get(id(r)))
         if r["op"] != "move":
@@ -507,7 +554,13 @@ def save(path, plan):
         json.dump(plan, f, ensure_ascii=False, indent=1)
 
 
-def quarantine(root, rel, notes, sha=None):
+def quarantine_receipt(root, row):
+    identity = [row["origin"], int(row["seq"]), row["old_rel"], row["sha256"]]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return root / IDX / "quarantine_receipts" / f"{key}.json"
+
+
+def quarantine(root, rel, notes, sha=None, *, delete_row=None):
     """Move a file (partial copy, tombstoned or replaced placement) into _index/quarantine/ (never deleted)."""
     path = target_path(root, rel)
     qdir = root / IDX / "quarantine"
@@ -519,7 +572,15 @@ def quarantine(root, rel, notes, sha=None):
     while dest.exists():
         n += 1
         dest = qdir / f"{sha[:8]}_{n}_{path.name}"
-    move_exclusive(path, dest, sha)
+    if delete_row is None:
+        move_exclusive(path, dest, sha)
+    else:
+        def record(destination):
+            proof = quarantine_receipt(root, delete_row)
+            save(proof, {"name": destination.name, "ino": destination.stat().st_ino})
+            with directory_fd(proof.parent) as fd:
+                os.fsync(fd)
+        move_exclusive(path, dest, sha, on_ready=record)
     notes.append(f"quarantined {rel} -> {dest}")
 
 
@@ -615,7 +676,7 @@ def refuse(a, view, out, ledger, why):
     if fold(a["rel"]) in view.held:
         view.drop(a["rel"])
     for r in ledger:
-        if [r["origin"], int(r["seq"])] == a["row"]:
+        if [r["origin"], int(r["seq"])] == a.get("row"):
             r[a["vol"]] = ""
     out["unplaced"].append(f"{a['vol']}: {a['rel']}: {why}")
 
@@ -636,7 +697,9 @@ def apply_tombstone(roots, a, root, view, note, out, ledger, directories):
         if not src.is_file() or digest(src) != a["sha"]:
             return refuse(a, view, out, ledger, f"source {a['src_rel']} on {a['src_vol']} missing or changed; left alone")
     note(a, quarantine=True)
-    quarantine(root, a["rel"], out["notes"], old)
+    delete_row = next((r for r in ledger if [r["origin"], int(r["seq"])] == a["row"]), None) \
+        if a["kind"] == "retire" and a["vol"] == "master" else None
+    quarantine(root, a["rel"], out["notes"], old, delete_row=delete_row)
     if a["kind"] == "retire":
         try:
             path.parent.rmdir()  # only succeeds when empty
@@ -661,8 +724,23 @@ def apply_tombstone(roots, a, root, view, note, out, ledger, directories):
     a["status"] = "done"
 
 
+def invalidate_cache(root, rel):
+    # Invalidate both sources of cache hits before the next action can fail.
+    state = rd(root, "state")
+    wr(root, "state", [r for r in state if r["rel"] != rel])
+    path = udir(root) / "cache.csv"
+    with metadata_open(path, "r", newline="") as stream:
+        rows = [r for r in csv.DictReader(stream) if r["rel"] != rel]
+    with atomic_output(path, newline="") as stream:
+        writer = csv.DictWriter(stream, FILES["state"][1], extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def apply_plan(roots, idents, views, plan, out, ledger):
     journals, directories = {}, {}
+    dead = tombstones(ledger)
+    invalid = set()
 
     def note(a, **rec):  # durable, on the destination drive, before the destination exists or gets data
         if a["vol"] not in journals:
@@ -706,19 +784,55 @@ def apply_plan(roots, idents, views, plan, out, ledger):
                 if held and held[1] == a["sha"]:
                     view.restat(a["rel"], new)
             else:
-                src, dst = target_path(roots[a["src_vol"]], a["src_rel"], directories), target_path(root, a["rel"], directories)
-                note(a, start=True)
-                try:
-                    copy_new(src, dst, lambda st, a=a: note(a, ino=st.st_ino))
-                except FileExistsError:
-                    if not (dst.is_file() and dst.stat().st_size == a["size"] and digest(dst) == a["sha"]):
-                        a["status"] = "conflict"
-                        view.drop(a["rel"])
-                        out["unplaced"].append(f"{a['vol']}: {a['rel']} appeared since plan; not overwritten")
+                dst = target_path(root, a["rel"], directories)
+                sha = a["sha"]
+                planned = (a["src_vol"], a["src_rel"])
+                holders = [planned] + [(v, rel) for v in roots for rel in sorted(views[v].shas.get(sha, ()))
+                                       if (v, rel) != planned and (fold(rel), sha) not in dead]
+                for v, rel in holders:
+                    if (v, rel) in invalid or (v == a["vol"] and fold(rel) == fold(a["rel"])):
                         continue
-                if digest(dst) != a["sha"]:
-                    raise OSError(f"copy verification failed on {a['vol']}: {a['rel']}")
-                view.restat(a["rel"], dst)
+                    src = target_path(roots[v], rel, directories)
+                    if not src.is_file():
+                        continue
+                    source_hash = hashlib.sha256()
+                    created = None
+
+                    def opened(st):
+                        nonlocal created
+                        created = st
+                        note(a, ino=st.st_ino)
+
+                    note(a, start=True)
+                    try:
+                        copy_new(src, dst, opened, source_hash=source_hash)
+                    except FileExistsError:
+                        if not (dst.is_file() and dst.stat().st_size == a["size"] and digest(dst) == sha):
+                            refuse(a, view, out, ledger, "appeared since plan; not overwritten")
+                            a["status"] = "conflict"
+                            break
+                    else:
+                        if source_hash.hexdigest() != sha:
+                            invalid.add((v, rel))
+                            held = views[v].held.get(fold(rel))
+                            if held and held[1] == sha:
+                                views[v].drop(rel)
+                            invalidate_cache(roots[v], rel)
+                            if created is None or not os.path.samestat(created, dst.lstat()):
+                                refuse(a, view, out, ledger, "failed copy destination changed; left alone")
+                                break
+                            quarantine(root, a["rel"], out["notes"])
+                            out["notes"].append(f"{v}: {rel} did not match cached sha; left source in place")
+                            continue
+                    if digest(dst) != sha:
+                        raise OSError(f"copy verification failed on {a['vol']}: {a['rel']}")
+                    a["src_vol"], a["src_rel"] = v, rel
+                    view.restat(a["rel"], dst)
+                    break
+                else:
+                    refuse(a, view, out, ledger, "no source matches the planned sha256")
+                if a["status"] != "pending":
+                    continue
             a["status"] = "done"
     finally:
         for jf in journals.values():
@@ -800,13 +914,14 @@ def local_dirs(cfg):
     """The local index and reports never live under a volume root. The only things written onto
     a volume are its _index metadata: on a dry run just _index/union/cache.csv."""
     work = Path(cfg["paths"]["index_db"]).expanduser().resolve().parent  # '..' and symlinks resolved
-    dirs = (work, (work.parent / "reports").resolve())  # a symlinked reports dir is followed too
-    for d in dirs:
+    dirs = (work, work.parent / "reports")
+    for path in dirs:
+        d = path.resolve()
         for name, root in cfg["roots"].items():
             root = Path(root).expanduser().resolve()
             if d == root or d.is_relative_to(root):
                 raise ValueError(f"local artifact dir {d} is inside volume {name} ({root}); move index_db off the volume")
-    return dirs
+    return tuple(config.safe_output(path) for path in dirs)
 
 
 def union(cfg, names=None, apply=False, timeout=60, rehash=False):

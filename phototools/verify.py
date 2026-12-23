@@ -4,9 +4,13 @@ import argparse
 from datetime import datetime
 from html import escape
 from pathlib import Path
+import os
 import random
 from . import config
+from .metadata import directory_fd
+from .regroup import rd
 from .sync import digest, inventory, protected
+from .union import base_of
 
 
 def verify(roots, sample=200, seed=None):
@@ -14,24 +18,55 @@ def verify(roots, sample=200, seed=None):
         raise ValueError("Need at least two roots and a nonnegative sample")
     inventories = [(name, inventory(root)) for name, root in roots.items()]
     base_name, base = inventories[0]
-    selected = random.Random(seed).sample(sorted(base), min(sample, len(base)))
-    hashes = {rel: digest(base[rel]) for rel in selected}
+    hashes, sampled, changed = {}, {}, {}
+    for name, files in inventories:
+        selected = set(random.Random(seed).sample(sorted(files), min(sample, len(files))))
+        state = {r["rel"]: r for r in rd(roots[name], "state")}
+        hashes[name], sampled[name], changed[name] = {}, {}, []
+        for rel, path in files.items():
+            st = path.stat()
+            row = state.get(rel, {})
+            cached = row.get("sha256", "")
+            current = len(cached) == 64 and all(
+                row.get(field) == str(getattr(st, f"st_{field}"))
+                for field in ("size", "mtime_ns", "ino", "ctime_ns"))
+            if rel in selected or not current:
+                value = digest(path)
+                if rel in selected:
+                    sampled[name][rel] = value
+                if current and value != cached:
+                    changed[name].append(rel)
+            else:
+                value = cached
+            hashes[name][rel] = value
     rows = []
-    mismatch = 0
+    mismatch = sum(len(paths) for paths in changed.values())
+    print(f"cached content mismatches: {mismatch}")
+    base_hashes = hashes[base_name]
+    base_shas = set(base_hashes.values())
+    rows.append("<h2>Cached content mismatches</h2><ul>" + "".join(
+        f"<li>{escape(name)} / {escape(rel)}</li>" for name, paths in changed.items() for rel in sorted(paths)) + "</ul>")
     for name, files in inventories[1:]:
-        details = {"missing": sorted(base.keys() - files.keys()),
-                   "extra": sorted(files.keys() - base.keys()), "differs": [], "size-mismatch": [], "hash-mismatch": []}
-        mismatch += len(details["missing"])
+        other = hashes[name]
+        shas = set(other.values())
+        details = {"missing-content": sorted(base_shas - shas), "extra-content": sorted(shas - base_shas),
+                   "missing": sorted(base.keys() - files.keys()), "extra": sorted(files.keys() - base.keys()),
+                   "differs": [], "size-mismatch": [], "hash-mismatch": []}
+        mismatch += len(base_shas ^ shas)
+        base_placements = {(base_of(rel, sha), sha) for rel, sha in base_hashes.items()}
+        other_placements = {(base_of(rel, sha), sha) for rel, sha in other.items()}
+        details["missing"] = [rel for rel in details["missing"]
+                              if (base_of(rel, base_hashes[rel]), base_hashes[rel]) not in other_placements]
+        details["extra"] = [rel for rel in details["extra"]
+                            if (base_of(rel, other[rel]), other[rel]) not in base_placements]
         for rel in sorted(base.keys() & files.keys()):
             first, second = base[rel].stat(), files[rel].stat()
             if (first.st_size, first.st_mtime // 2) != (second.st_size, second.st_mtime // 2):
                 details["differs"].append(rel)
             if first.st_size != second.st_size:
                 details["size-mismatch"].append(rel)
-                mismatch += 1
-            if rel in hashes and hashes[rel] != digest(files[rel]):
+            if (rel in sampled[base_name] or rel in sampled[name]) and base_hashes[rel] != other[rel]:
                 details["hash-mismatch"].append(rel)
-                mismatch += 1
         heading = f"{name} compared with {base_name}"
         rows.append(f"<h2>{escape(heading)}</h2>")
         for kind, paths in details.items():
@@ -76,8 +111,10 @@ def run(args, parser):
         report, code = verify(roots, args.sample, args.seed)
         if args.apply:
             out.parent.mkdir(parents=True, exist_ok=True)
-            with out.open("x", encoding="utf-8") as stream:
-                stream.write(report)
+            with directory_fd(out.parent) as parent:
+                fd = os.open(out.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(report)
             print(f"report: {out}")
         else:
             print(f"would write report: {out}")
