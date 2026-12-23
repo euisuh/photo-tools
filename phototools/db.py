@@ -1,8 +1,11 @@
 """SQLite inventory; media are only read."""
 
+from contextlib import closing
 import sqlite3
 from pathlib import Path
 from .config import media_files, nfc, safe_output, same_mtime
+from .metadata import check_file
+from .sync import digest, target_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS file(
@@ -51,19 +54,62 @@ def index(connection, root, records=(), mtime_tolerance=0):
             equal_time = same_mtime(mtime, old["mtime"]) if old and mtime_tolerance == 2 else old and mtime == old["mtime"]
             unchanged = old and old["size"] == stat.st_size and equal_time
             meta = metadata.get(rel, {})
-            fields = ("taken_utc", "tz", "lat", "lon", "model", "w", "h")
+            fields = ("taken_utc", "tz", "lat", "lon", "model", "w", "h", "taken_local")
             values = [meta.get(k, old[k] if unchanged else None) for k in fields]
-            connection.execute("""INSERT INTO file(root,rel_nfc,size,mtime,sha256,taken_utc,tz,lat,lon,model,w,h,kind)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root,rel_nfc) DO UPDATE SET
+            connection.execute("""INSERT INTO file(root,rel_nfc,size,mtime,sha256,taken_utc,tz,lat,lon,model,w,h,taken_local,kind)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(root,rel_nfc) DO UPDATE SET
                 size=excluded.size,mtime=excluded.mtime,sha256=excluded.sha256,
                 taken_utc=excluded.taken_utc,tz=excluded.tz,lat=excluded.lat,lon=excluded.lon,
-                model=excluded.model,w=excluded.w,h=excluded.h,kind=excluded.kind""",
+                model=excluded.model,w=excluded.w,h=excluded.h,taken_local=excluded.taken_local,kind=excluded.kind""",
                 (str(root), rel, stat.st_size, mtime, old["sha256"] if unchanged else None,
                  *values, old["kind"] if unchanged else None))
             if old and not unchanged:
                 connection.execute("DELETE FROM tag WHERE file_id=?", (old["id"],))
             count += 1
     return count
+
+
+def transfer_capture_times(path, roots, views):
+    """Fill master inventory from matching ingested content on mounted volumes."""
+    path = safe_output(path, roots.values())
+    if not path.is_file():
+        return
+    check_file(path.stat(), path)
+    master = roots["master"]
+    with closing(connect(path, roots.values())) as con, con:
+        dates = {}
+        for vol, root in roots.items():
+            if vol == "master":
+                continue
+            for rel, sha, local in con.execute("SELECT rel_nfc,sha256,taken_local FROM file "
+                                               "WHERE root=? AND taken_local IS NOT NULL", (str(root),)):
+                held = views[vol].held.get(nfc(rel).lower())
+                if held and held[1] == sha:
+                    dates.setdefault(sha, set()).add(local)
+        if not dates:
+            return
+        known = set(map(tuple, con.execute("SELECT rel_nfc,sha256 FROM file "
+                                          "WHERE root=? AND taken_local IS NOT NULL", (str(master),))))
+        directories = {}
+        for sha, times in dates.items():
+            if len(times) != 1:
+                continue
+            for rel in views["master"].shas.get(sha, ()):
+                if (rel, sha) in known:
+                    continue
+                photo = target_path(master, rel, directories)
+                info = photo.stat()
+                if digest(photo) != sha:
+                    continue
+                old = con.execute("SELECT id,sha256 FROM file WHERE root=? AND rel_nfc=?",
+                                  (str(master), rel)).fetchone()
+                if old and old["sha256"] != sha:
+                    con.execute("DELETE FROM tag WHERE file_id=?", (old["id"],))
+                    con.execute("DELETE FROM file WHERE id=?", (old["id"],))
+                con.execute("INSERT INTO file(root,rel_nfc,size,mtime,sha256,taken_local) VALUES(?,?,?,?,?,?) "
+                            "ON CONFLICT(root,rel_nfc) DO UPDATE SET taken_local=excluded.taken_local, "
+                            "size=excluded.size,mtime=excluded.mtime",
+                            (str(master), rel, info.st_size, int(info.st_mtime), sha, next(iter(times))))
 
 
 def remember_roots(connection, roots, ids):

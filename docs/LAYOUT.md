@@ -24,7 +24,7 @@ What the tools expect on disk. The library root on each drive is a folder called
 
 ## Volume identity
 
-A drive is found by scanning `<volumes dir>/*/98_photo/_index/VOLUME_ID`, not by its mount name, so renaming a drive in Finder does not matter. The volumes dir is `/Volumes` unless `[discovery].volumes_dir` or `$PHOTO_TOOLS_VOLUMES_DIR` says otherwise. The tools stop if two drives claim the same `name` or `uuid`, or if a `98_photo` has no valid `VOLUME_ID`. A drive that does not answer within `[discovery].timeout` seconds is skipped. Synchronization requires the exact pair in the local `[approved_volumes]` table. The lock filename is retained for compatibility with earlier orientation tools.
+A drive is found by scanning `<volumes dir>/*/98_photo/_index/VOLUME_ID`, not by its mount name, so renaming a drive in Finder does not matter. The volumes dir is `/Volumes` unless `[discovery].volumes_dir` or `$PHOTO_TOOLS_VOLUMES_DIR` says otherwise. The tools stop if two drives claim the same `name` or `uuid`, or if a `98_photo` has no valid `VOLUME_ID`. A drive that does not answer within `[discovery].timeout` seconds is skipped. Synchronization requires the exact pair in the local `[approved_volumes]` table. The writer holds an exclusive kernel lock on `orient.lock`. Process exit releases it. The next writer reclaims a leftover lock file and logs its recorded PID. Finish older writers before upgrading.
 
 The recognised names are `master`, `t7` and `euisuh`. The master is the index authority: `photos.db` lives outside every drive (`[paths].index_db`) and the tools refuse a path inside a drive.
 

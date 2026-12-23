@@ -47,3 +47,7 @@ can merge and replay outstanding changes when it returns.
 `tests.test_union` includes seeded histories with clock rollback, partial mounts,
 and an injected copy failure. The tests check convergence, preservation of
 content, and that a further sync has no actions.
+
+Union queues incoming master copies in `pending_index.csv` even on the first
+sync. When an ingested copy has a recorded capture time, union can carry it
+to the master inventory after verifying matching content.

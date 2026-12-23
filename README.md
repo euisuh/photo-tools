@@ -50,6 +50,10 @@ python3 -m fixtures.preservation.faults --seed 2026
 python3 -m pip wheel --no-deps --wheel-dir /tmp/photo-tools-wheels .
 ```
 
+The CI recovery job publishes crash timings and the test filesystem for macOS
+and Linux. Point `TMPDIR` at a scratch folder on another filesystem to run the
+same [recovery benchmark](fixtures/preservation/README.md#crash-recovery-benchmark).
+
 ## Quickstart: a dry run on throwaway folders
 
 This builds two fake drives and a fake memory card in a temp directory, so no real photo is involved. A drive is any folder `98_photo` with an `_index/VOLUME_ID` file inside.
@@ -95,7 +99,7 @@ See the [ledger format and replay rules](docs/LEDGER.md).
 
 Checked against the code and tests:
 
-- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata. Ingest, sync, regroup, ledger, and orientation writers share a per-drive lock. Metadata updates use exclusive temporary files and refuse hard-linked destinations.
+- Write commands are dry runs unless you pass `--apply` (ingest, sync, regroup, ledger-delete, ledger-replace, orient-apply). An ingest dry run writes nothing. A union-sync dry run writes only a hash cache under `_index/union/` and an HTML report. Union skips volumes with symlinked metadata. Ingest, sync, regroup, ledger, and orientation writers share a per-drive lock. After a writer exits unexpectedly, the next run takes over the stale lock and logs its recorded PID. Finish any writer running an older version before upgrading. Metadata updates use exclusive temporary files and refuse hard-linked destinations.
 - Ingest verifies each copy under `_index/ingest_tmp/` before publishing it. A retry moves staging leftovers to `_index/quarantine/`. Publication requires hard links or macOS exclusive rename support on the target filesystem.
 - Library media is never overwritten. Copies reserve the destination exclusively; if a different file already sits at the path, the incoming copy gets a distinct name (`name__from-<drive>-<sha8>.ext`) and both are kept. Moves refuse to replace an existing path.
 - Union moves remove the old name only after verifying the destination hash and syncing its directory entries. With ingest `--delete-source`, a card file is removed only after the verified library copy and its directory entries have been synced to disk. Deleting and replacing go to `_index/quarantine/`.

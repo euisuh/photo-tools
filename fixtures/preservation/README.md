@@ -29,12 +29,18 @@ file. `move-before-unlink` exits after creating the second name and before
 removing the first. `ingest-partial` interrupts a staged card copy, runs union
 before ingest recovery, then checks quarantine and full publication.
 `ledger-commit` sweeps all eight CSV write positions during a two-drive move
-commit, using a fresh archive for each position. The runner waits for the child to exit, verifies the
-interrupted layout and clears the stale writer locks in its temporary archive.
-It then checks recovered paths and bytes on both drives and verifies that a
-second apply has no work. Times include Python startup and the full apply
+commit, using a fresh archive for each position. `ledger-delete` exits after
+writing the quarantine receipt and recovers through union sync.
+`ledger-restore` exits after writing the restore row, retries the restore,
+then syncs it to the backup. The runner leaves crash locks in place and times
+normal recovery. It checks paths and bytes on both drives and verifies that
+a second union apply has no work. Times include Python startup and the full apply
 command. Use the same filesystem and Python version when comparing runs.
-Set `TMPDIR` to an empty test location on the filesystem you want to exercise.
+Set `TMPDIR` to a writable scratch location on the filesystem you want to
+exercise. The repository's GitHub Actions recovery jobs run on macOS and Linux.
+Each job summary records the host, Python version, filesystem information and
+scenario results. These results cover the runner filesystems shown in the
+summary. Hardware removal and power loss require separate testing.
 
 With `--seed`, the runner exercises a delete, a restore, an edit and a rename
 while one of three drives misses intermediate syncs. Each seed selects the

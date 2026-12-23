@@ -12,14 +12,15 @@ import tempfile
 from time import perf_counter
 from unittest.mock import patch
 
-from phototools import ingest, sync, union
+from phototools import cli, ingest, ledger, sync, union
 from .run import HERE, contents, populate
 
 CRASH = 86
 PHOTO = "complete synthetic photo"
 OLD, NEW = "trip/a.jpg", "album/a.jpg"
 PORTABLE = ("partial-copy", "same-mtime-corruption")
-SCENARIOS = (*PORTABLE, "move-before-unlink", "ingest-partial", "ledger-commit")
+SCENARIOS = (*PORTABLE, "move-before-unlink", "ingest-partial", "ledger-commit", "ledger-delete", "ledger-restore")
+KEEPER = "trip/keeper.jpg"
 INGESTED = "2023/2023-Q4 Dump/a.jpg"  # populate uses a fixed November 2023 timestamp
 
 
@@ -37,6 +38,18 @@ def crash_apply(scenario, config, call):
 
         with patch.object(shutil, "copyfileobj", interrupt):
             return ingest.main(ingest_args(config))
+
+    if scenario in ("ledger-delete", "ledger-restore"):
+        def interrupt(*args):
+            os._exit(CRASH)
+
+        if scenario == "ledger-delete":
+            with patch.object(union, "finish_move", interrupt):
+                return cli.main(["--config", config, scenario, "--plan",
+                                 str(Path(config).with_name("delete.csv")), "--apply"])
+        sha = union.digest(Path(config).parent / "volumes/master/98_photo" / KEEPER)
+        with patch.object(ledger, "move_exclusive", interrupt):
+            return cli.main(["--config", config, scenario, "--path", OLD, "--sha256", sha, "--apply"])
 
     if scenario == "ledger-commit":
         remaining = int(call)
@@ -139,6 +152,15 @@ def benchmark(scenario, call=1, adapter=None):
             run_checked(apply)
             (master / NEW).parent.mkdir()
             (master / OLD).rename(master / NEW)
+        if scenario in ("ledger-delete", "ledger-restore"):
+            populate(master, {KEEPER: PHOTO})
+            run_checked(apply)
+            delete_plan = base / "delete.csv"
+            delete_plan.write_text(f"path,keeper\n{OLD},{KEEPER}\n", encoding="utf-8")
+            ledger_cli = [sys.executable, "-m", "phototools", "--config", str(config)]
+            if scenario == "ledger-restore":
+                run_checked(ledger_cli + ["ledger-delete", "--plan", str(delete_plan), "--apply"])
+                run_checked(apply)
         failed = run_checked([*adapter, "interrupt"] if adapter else [sys.executable, "-c",
                               "import sys; from fixtures.preservation.faults import crash_apply; "
                               "sys.exit(crash_apply(*sys.argv[1:]))", scenario, str(config), str(call)], CRASH)
@@ -147,13 +169,23 @@ def benchmark(scenario, call=1, adapter=None):
             "move-before-unlink": {OLD: PHOTO, NEW: PHOTO},
             "ingest-partial": {},
             "ledger-commit": {NEW: PHOTO},
+            "ledger-delete": {OLD: PHOTO, KEEPER: PHOTO},
+            "ledger-restore": {KEEPER: PHOTO},
         }[scenario]
         if contents(backup) != interrupted:
             raise AssertionError(f"unexpected interrupted layout: {contents(backup)}")
-        # The child has exited and nobody else can be writing to these temporary archives.
-        for root in () if adapter else (master, backup):
-            (root / "_index/orient.lock").unlink(missing_ok=True)
         recovery = 0
+        if scenario == "ledger-delete":
+            row, = union.rd(master, "ledger")
+            receipt = union.quarantine_receipt(master, row)
+            quarantined = master / "_index/quarantine" / json.loads(receipt.read_text())["name"]
+            if contents(master) != interrupted or quarantined.read_text() != PHOTO:
+                raise AssertionError("delete did not stop after writing its quarantine receipt")
+        if scenario == "ledger-restore":
+            if contents(master) != interrupted or union.rd(master, "ledger")[-1]["master"]:
+                raise AssertionError("restore did not stop before publishing the file")
+            recovery += run_checked(ledger_cli + ["ledger-restore", "--path", OLD,
+                                                  "--sha256", union.digest(master / KEEPER), "--apply"])
         if scenario == "ingest-partial":
             run_checked(apply)  # union between crash and ingest recovery must see no partial
             if contents(master) or contents(backup):
@@ -165,6 +197,10 @@ def benchmark(scenario, call=1, adapter=None):
                 raise AssertionError("ingest did not quarantine its staged partial")
         recovery += run_checked(apply)
         expected = {{"partial-copy": OLD, "ingest-partial": INGESTED}.get(scenario, NEW): PHOTO}
+        if scenario in ("ledger-delete", "ledger-restore"):
+            expected = {KEEPER: PHOTO}
+            if scenario == "ledger-restore":
+                expected[OLD] = PHOTO
         if contents(master) != expected or contents(backup) != expected:
             raise AssertionError("recovery did not converge to the expected paths and bytes")
         run_checked(apply)
@@ -217,8 +253,6 @@ def seeded_convergence(seed):
         failed = run_checked([sys.executable, "-c",
                               "import sys; from fixtures.preservation.faults import crash_apply; "
                               "sys.exit(crash_apply(*sys.argv[1:]))", fault, str(config), str(call)], CRASH)
-        for root in roots.values():
-            (root / "_index/orient.lock").unlink(missing_ok=True)
         recovery = run_checked(apply)
         run_checked(apply)
         for name, root in roots.items():

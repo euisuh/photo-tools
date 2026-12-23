@@ -177,14 +177,14 @@ class OrientFix(unittest.TestCase):
         self.assertEqual(self.qfile().read_bytes(), JPEG)
 
     def test_lock_blocks_second_writer_and_is_not_auto_broken(self):
-        (self.m / "_index" / "orient.lock").write_text("123")
-        with self.assertRaises(OSError):
-            self.run_apply(self.dec())
-        with self.assertRaises(OSError):
-            orient_fix.undo(self.cfg, True)
-        self.assertTrue((self.m / "_index" / "orient.lock").exists())
-        self.assertEqual(sha(self.f), self.old)
-        self.assertEqual(self.run_apply(self.dec(), do=False)[0], 0)  # dry run needs no lock
+        with orient_fix.writer_lock(self.m):
+            with self.assertRaises(OSError):
+                self.run_apply(self.dec())
+            with self.assertRaises(OSError):
+                orient_fix.undo(self.cfg, True)
+            self.assertTrue((self.m / "_index" / "orient.lock").exists())
+            self.assertEqual(sha(self.f), self.old)
+            self.assertEqual(self.run_apply(self.dec(), do=False)[0], 0)  # dry run needs no lock
 
     def test_lock_released_after_run(self):
         self.run_apply(self.dec())

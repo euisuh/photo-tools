@@ -33,7 +33,7 @@ import shutil
 import sys
 import threading
 import time
-from . import config
+from . import config, db
 from .config import guarded
 from .metadata import atomic_output, copy_metadata, directory_fd, metadata_open, writer_lock
 from .regroup import IDX, FILES, LEGACY_CELLS, now, rd, record_moves, wr
@@ -350,6 +350,12 @@ def replay(vols, views, ledger, out, dead):
             sha = tail["new_sha256"] if tail["op"] == "replace" else tail["sha256"]
             candidates = [n for n in transitions.get((fold(tail["new_rel"]), sha), ())
                           if n["origin"] != tail["origin"] or int(n["seq"]) > int(tail["seq"])]
+            # A later transition on the same origin can revisit this placement.
+            # Keep the first eligible edge from each origin before checking for forks.
+            first_by_origin = {}
+            for candidate in sorted(candidates, key=lambda n: int(n["seq"])):
+                first_by_origin.setdefault(candidate["origin"], candidate)
+            candidates = list(first_by_origin.values())
             if not candidates:
                 break
             if len(candidates) > 1:
@@ -389,7 +395,7 @@ def replay(vols, views, ledger, out, dead):
                 continue
             view = views[v]
             # Same sha moved differently by two volumes: master wins, else the earliest.
-            beaten = any(x is not r and x["origin"] != v and x.get(v) not in ("done", "absent") and rank[id(x)] < rank[id(r)]
+            beaten = any(x["origin"] != r["origin"] and x["origin"] != v and x.get(v) not in ("done", "absent") and rank[id(x)] < rank[id(r)]
                          for x in rivals[(sha, fold(r["old_rel"]))])
             o, n = view.held.get(fold(r["old_rel"])), view.held.get(fold(r["new_rel"]))
             if n and n[1] in versions:
@@ -865,28 +871,31 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
                                             if a["vol"] == "master" and a["kind"] == "move"]
         groups = rd(master, "groups")
         record_moves(cfg, master, moves, groups)
+        db.transfer_capture_times(cfg["paths"]["index_db"], roots, views)
         if groups:
             wr(master, "groups", groups)
     for v in vols:
         root, f = roots[v], found[v]
         wr(root, "state", [state_row(*r) for r in sorted(views[v].held.values())])
+        copied = [a for a in final.values() if a["vol"] == v and a["kind"] == "copy" and v == "master"]
+        pending = [{"ts": ts, "op": "new", "rel": a["rel"], "sha256": a["sha"]} for a in copied]
+        if not f["baseline"]:
+            pending += [{"ts": ts, "op": op, "rel": r, "sha256": f["sha"][r]}
+                        for op, paths in (("new", f["fresh"]), ("modified", f["modified"])) for r in paths]
+            pending += [{"ts": ts, "op": "modified", "rel": a["rel"], "sha256": a["sha"]}
+                        for a in done if a["vol"] == v and a["kind"] == "replace"]
+        if pending or not f["baseline"]:
+            wr(root, "pending", rd(root, "pending") + pending)
         if f["baseline"]:
-            continue  # first union run on this volume: everything is "new", nothing to log
-        sha = {**f["sha"], **{a["rel"]: a["sha"] for a in done if a["vol"] == v and a["kind"] == "copy"}}
-        copied = [a["rel"] for a in done if a["vol"] == v and a["kind"] == "copy"] if v == "master" else []
-        wr(root, "pending", rd(root, "pending")
-           + [{"ts": ts, "op": "new", "rel": r, "sha256": sha[r]} for r in f["fresh"] + copied]
-           + [{"ts": ts, "op": "modified", "rel": r, "sha256": sha[r]} for r in f["modified"]]
-           + [{"ts": ts, "op": "modified", "rel": a["rel"], "sha256": a["sha"]} for a in done
-              if a["vol"] == v and a["kind"] == "replace"])
+            continue
         wr(root, "deleted", rd(root, "deleted") + [{"ts": ts, "rel": r, "sha256": f["prev_sha"][r]} for r in f["lost"]]
            + [{"ts": ts, "rel": a["rel"], "sha256": a["sha"]} for a in done if a["vol"] == v and a["kind"] == "retire"])
     if "master" in vols:
         for v in vols:
             for name in MASTER_COPIES if v != "master" else ():
                 src, dst = roots["master"] / IDX / name, roots[v] / IDX / name
-                if src.is_file() and not (dst.is_file() and (dst.stat().st_size, int(dst.stat().st_mtime))
-                                          == (src.stat().st_size, int(src.stat().st_mtime))):
+                if src.is_file() and not (dst.is_file() and dst.stat().st_size == src.stat().st_size
+                                          and config.same_mtime(dst.stat().st_mtime, src.stat().st_mtime)):
                     copy_metadata(src, dst)
 
 

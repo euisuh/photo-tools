@@ -62,14 +62,19 @@ def _delete(master, plan, apply):
             sha = digest(pf)
             if digest(kf) != sha or r.get("sha256", sha) not in ("", sha):
                 raise ValueError("keeper or planned sha256 differs from the file")
+            if (fold(k), sha) in dead:
+                raise ValueError("keeper is itself pending deletion")
         except (ValueError, OSError) as error:
             print(f"SKIP    {p}: {error}")
             bad += 1
             continue
+        todo.append((p, k, sha, pf.stat().st_size, r.get("reason") or "duplicate"))
+    if len(paths) != len(rows):
+        raise ValueError("Duplicate normalized paths in delete plan")
+    for p, k, sha, _, _ in todo:
         old = dead.get((fold(p), sha))
         print(f"{'DELETE' if apply else 'WOULD DELETE':<7} {p} (sha {sha[:8]}, keeper {k})"
               + (" [already in ledger]" if old and old["op"] == "delete" else ""))
-        todo.append((p, k, sha, pf.stat().st_size, r.get("reason") or "duplicate"))
     if apply and todo:
         mine = []
         for p, k, sha, size, why in todo:  # ledger first: a crash leaves the row, a rerun finishes the move
