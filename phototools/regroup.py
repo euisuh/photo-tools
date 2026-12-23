@@ -12,7 +12,6 @@ import html
 import re
 import sqlite3
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from . import config, db
@@ -42,7 +41,7 @@ def move_exclusive(old, new, sha=None):
 
 
 def now():
-    return time.strftime("%Y-%m-%dT%H:%M:%S")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def rd(root, key, volumes=()):

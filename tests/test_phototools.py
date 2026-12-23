@@ -143,6 +143,11 @@ class PhotoToolsTests(unittest.TestCase):
         batch[0]["tags"].append(("place:doha", "high", "gps"))
         self.assertEqual(group.propose(batch, 1), {"name": "2024-04-01 doha ?", "dump": False})
 
+    def test_invalid_curated_filename_keeps_valid_exif_time(self):
+        raw = {"SourceFile": str(self.root / "20240230_120000__a.jpg"),
+               "DateTimeOriginal": "2024:02:28 10:00:00", "OffsetTimeOriginal": "+09:00"}
+        self.assertEqual(exif.normalize(raw, self.root)["taken_utc"], "2024-02-28T01:00:00+00:00")
+
     def test_exif_dump_resume(self):
         paths = [self.file("a.jpg"), self.file("b.heic")]
         self.file("skip.h265")

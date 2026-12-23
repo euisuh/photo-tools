@@ -81,13 +81,14 @@ python3 -m phototools.sync --config "$D"/config.toml --union --apply
 
 `--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
 
-With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync and ingest require approved name and UUID pairs, including on dry runs. Regroup, ledger and orientation writers check approval before changing the archive. Ingest checks all discovered photo drives and rechecks the proof drive before removing a card file with `--delete-source`. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
+With real drives, leave `PHOTO_TOOLS_VOLUMES_DIR` unset so discovery uses `/Volumes`. On the local config, add each trusted drive's exact name and UUID from its `98_photo/_index/VOLUME_ID` to `[approved_volumes]`. Check the label against the intended physical drive before adding it. Sync, ingest, and verify require approved name and UUID pairs, including on dry runs. Regroup, ledger and orientation writers check approval before changing the archive. Ingest locks the participating drives for `--delete-source` and revalidates the proof volume and both files before removing a card file. `--volumes master,t7` selects a subset for union sync. See [AGENT_QUICKSTART.md](AGENT_QUICKSTART.md) for operating procedures.
 
 The authority volume is named `master`. Add any number of backups by listing
 their names and UUIDs in `[approved_volumes]`. Keep each name and UUID stable.
 The ledger adds acknowledgement columns for configured drives and preserves
 existing columns. Legacy `--to` refuses drives with union metadata or backup-origin
 ledger entries. Use `phototools sync --union --volumes master,<backup>`.
+See the [ledger format and replay rules](docs/LEDGER.md).
 
 ## Safety
 

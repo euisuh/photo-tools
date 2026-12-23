@@ -156,7 +156,7 @@ def safe_output(path, roots=()):
 def media_files(root):
     root = Path(root).resolve()
     for directory, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d != "_index" and not d.lower().endswith(".sparsebundle")
+        dirs[:] = sorted(d for d in dirs if d.casefold() != "_index" and not d.lower().endswith(".sparsebundle")
                          and not (Path(directory) / d).is_symlink())
         for name in sorted(names):
             path = Path(directory) / name
@@ -183,7 +183,7 @@ def source_path(root, rel, cache=None):
     """Resolve NFC keys to actual (possibly NFD) paths without escaping root."""
     root = Path(root).resolve()
     key = Path(rel)
-    if key.is_absolute() or ".." in key.parts or "_index" in key.parts:
+    if key.is_absolute() or ".." in key.parts or any(part.casefold() == "_index" for part in key.parts):
         raise ValueError("Unsafe relative path")
     current = root
     for part in key.parts:

@@ -152,10 +152,10 @@ skipped. Similarity scores rank photos for the given query.
 
 All dry-run by default; `--apply` writes. Never delete or overwrite, no `rsync --delete`; skip `*.sparsebundle`, `*.h265`, `_index`, `._*`, `.DS_Store`.
 
-- `scripts/ingest.sh SRC --root master [--apply]` copies new media into `ROOT/YYYY/YYYY-Qn Dump/` under the original name, skipping hashes already indexed.
+- `scripts/ingest.sh SRC --root master [--apply]` copies new media into `ROOT/YYYY/YYYY-Qn Dump/` under the original name, skipping hashes with a verified archive copy. A single ExifTool batch reads original capture time or creation time, with QuickTime UTC converted to the host timezone. Missing capture dates use local file mtime. The folder and `taken_local` use the same wall time.
 - `phototools sync --to BACKUP [--apply]` is the legacy copy-missing workflow. It refuses volumes with union state or backup-origin ledger entries. Use `phototools sync --union --volumes master,BACKUP` for those volumes. For t7 the sparsebundle is skipped.
-- `scripts/sync.sh --union [--rehash] [--apply]` synchronizes approved drives. Union writes one plan per drive and journals file creation incrementally. `--rehash` bypasses the hash cache for filesystems with coarse timestamps.
-- `scripts/verify_monthly.sh` compares the three drives and hash-samples files. It exits nonzero on a missing baseline file, size mismatch, or sampled hash mismatch. Timestamp differences are informational. HTML report in `reports/`.
+- `scripts/sync.sh --union [--rehash] [--apply]` synchronizes approved drives. Before writing new plans, union checks each destination for space for copies, replacements, temporary move or quarantine copies, and a 64 MiB margin. It journals file creation incrementally. `--rehash` bypasses the hash cache for filesystems with coarse timestamps.
+- `scripts/verify_monthly.sh` compares selected drives with approved names and UUIDs and hash-samples files. It exits nonzero on a missing baseline file, size mismatch, or sampled hash mismatch. Timestamp differences are informational. Each applied run writes a timestamped HTML report under `reports/` beside the config by default.
 - `scripts/enrich_yearly.sh` re-runs dump, index, tag, report. `scheduling/*.plist.example` are launchd examples, not installed.
 - `python3 -m phototools.scene --db index/photos.db --root ROOT --model /path/to/clip-checkpoint` writes `scene:*` tags for indexed photos on that root using local model files. It checkpoints successful classifications in SQLite against the resolved root, file identity and SHA-256. Failed decodes are retried on later runs.
 - Paths: the master library is `<master>/98_photo`; `_index/` on each drive holds `VOLUME_ID`, a `photos.db` snapshot and `tags.csv`.
@@ -169,3 +169,6 @@ the full workflow.
 
 ## Grouping and change tracking
 `scripts/regroup.sh init|detect|plan|apply|replay|status|mark-indexed|undo`; `sync.sh` runs detect + replay first. Rules: `GROUPING.md`. Procedures: `AGENT_QUICKSTART.md`.
+
+Copy hash checks immediately after writing may read from the OS page cache.
+The sampled verification command compares files on a separate run.

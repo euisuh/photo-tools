@@ -21,19 +21,30 @@ def timestamp(value):
         return None
 
 
+def capture_time(raw):
+    date = raw.get("SubSecDateTimeOriginal") or raw.get("DateTimeOriginal") or raw.get("CreateDate")
+    taken = timestamp(date)
+    if taken and taken.tzinfo is None and raw.get("OffsetTimeOriginal"):
+        taken = timestamp(str(date) + raw["OffsetTimeOriginal"])
+    return taken
+
+
 def normalize(raw, root):
     source = Path(raw["SourceFile"])
     root = Path(root).resolve()
     source = source if source.is_absolute() else root / source
     rel = source.resolve().relative_to(root)
-    date = raw.get("SubSecDateTimeOriginal") or raw.get("DateTimeOriginal") or raw.get("CreateDate")
-    taken = timestamp(date)
-    if taken and taken.tzinfo is None and raw.get("OffsetTimeOriginal"):
-        taken = timestamp(str(date) + raw["OffsetTimeOriginal"])
+    taken = capture_time(raw)
     # filename prefix YYYYMMDD_HHMMSS__ is the curated date; a wrong camera clock was corrected there (file moved), so trust it over EXIF when they differ by >1 day
     m = re.match(r"(\d{8})_(\d{6})__", source.name)
-    if m and taken and abs((taken.replace(tzinfo=None) - datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")).total_seconds()) > 86400 * 1.5:
-        taken = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+    if m and taken:
+        try:
+            curated = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+        except ValueError:
+            pass
+        else:
+            if abs((taken.replace(tzinfo=None) - curated).total_seconds()) > 86400 * 1.5:
+                taken = curated
     # shortcut: naive EXIF dates have unknown timezone; no UTC inference until supplied.
     utc = taken.astimezone(timezone.utc).isoformat() if taken and taken.tzinfo else None
     return {"rel": nfc(rel.as_posix()), "taken_utc": utc,
@@ -60,18 +71,10 @@ def dump(root, out_jsonl, batch=500):
     count = 0
     for offset in range(0, len(pending), batch):
         paths = pending[offset:offset + batch]
-        if any("\n" in str(p) or "\r" in str(p) for p in paths):
-            raise ValueError("Exiftool arg-files cannot represent newline filenames")
-        with tempfile.TemporaryDirectory() as directory:
-            args = Path(directory) / "files.args"
-            args.write_text("\n".join(str(p) for p in paths) + "\n", encoding="utf-8")
-            command = ["exiftool", "-fast2", "-n", "-json", "-r", "-charset", "filename=UTF8"]
-            for ext in sorted(EXTS):
-                command.extend(["-ext", ext])
-            result = subprocess.run(command + ["-@", str(args)], check=False, capture_output=True, text=True, encoding="utf-8")
-        if getattr(result, "returncode", 0) not in (0, 1) or not result.stdout.strip():  # exit 1 = some file warnings/errors
-            raise RuntimeError(f"exiftool failed: {result.returncode} {result.stderr[:300]}")
-        records = json.loads(result.stdout)
+        command = ["-fast2", "-n", "-r"]
+        for ext in sorted(EXTS):
+            command.extend(["-ext", ext])
+        records = read_batch(paths, command)
         allowed = {nfc(p.relative_to(root).as_posix()) for p in paths}
         for raw in records:
             if normalize(raw, root)["rel"] not in allowed:  # per-file Error records are kept, not fatal
@@ -81,3 +84,18 @@ def dump(root, out_jsonl, batch=500):
                 stream.write(json.dumps(raw, ensure_ascii=False) + "\n")
                 count += 1
     return count
+
+
+def read_batch(paths, options):
+    if not paths:
+        return []
+    if any("\n" in str(p) or "\r" in str(p) for p in paths):
+        raise ValueError("Exiftool arg-files cannot represent newline filenames")
+    with tempfile.TemporaryDirectory() as directory:
+        args = Path(directory) / "files.args"
+        args.write_text("\n".join(str(p) for p in paths) + "\n", encoding="utf-8")
+        command = ["exiftool", "-json", "-charset", "filename=UTF8", *options, "-@", str(args)]
+        result = subprocess.run(command, check=False, capture_output=True, text=True, encoding="utf-8")
+    if getattr(result, "returncode", 0) not in (0, 1) or not result.stdout.strip():
+        raise RuntimeError(f"exiftool failed: {result.returncode} {result.stderr[:300]}")
+    return json.loads(result.stdout)

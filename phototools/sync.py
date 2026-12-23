@@ -12,7 +12,7 @@ from .metadata import writer_lock
 
 
 def protected(path):
-    return any(p == "_index" or p == ".DS_Store" or p.startswith("._")
+    return any(p.casefold() in {"_index", ".ds_store"} or p.startswith("._")
                or p.lower().endswith((".sparsebundle", ".h265")) for p in Path(path).parts)
 
 

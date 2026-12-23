@@ -1,6 +1,7 @@
 import contextlib
 from datetime import datetime, timezone
 import io
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -71,7 +72,8 @@ class Phase2Tests(unittest.TestCase):
 
     def test_ingest_exif_date_and_nfc(self):
         path = self.file(self.source, unicodedata.normalize('NFD', '서울.jpg'))
-        result = subprocess.CompletedProcess([], 0, '[{"CreateDate":"2023:12:31 23:59:00"}]', '')
+        result = subprocess.CompletedProcess([], 0, json.dumps([{"SourceFile": str(path),
+                                                                  "CreateDate": "2023:12:31 23:59:00"}]), "")
         with patch('phototools.ingest.subprocess.run', return_value=result):
             self.run_main(ingest.main, [str(self.source), '--apply'])
         dest = self.roots['master'] / '2023/2023-Q4 Dump/서울.jpg'
@@ -184,6 +186,31 @@ class Phase2Tests(unittest.TestCase):
         html = report.read_text()
         self.assertIn('&lt;flipped&gt;.jpg', html)
         self.assertNotIn('<flipped>', html)
+
+    def test_verify_rejects_unapproved_selected_volume(self):
+        (self.roots["t7"] / "_index/VOLUME_ID").write_text("name=t7\nuuid=wrong\n")
+        error = io.StringIO()
+        with contextlib.redirect_stderr(error), self.assertRaises(SystemExit) as exit_status:
+            self.run_main(verify.main, ["--roots", "master,t7", "--apply"])
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertIn("unapproved identity", error.getvalue())
+        self.assertFalse((self.base / "reports").exists())
+
+    def test_verify_default_reports_can_run_twice(self):
+        for _ in range(2):
+            code, _ = self.run_main(verify.main, ["--roots", "master,t7", "--apply"])
+            self.assertEqual(code, 0)
+        self.assertEqual(len(list((self.base / "reports").glob("verify_*.html"))), 2)
+
+    def test_reserved_metadata_paths_are_case_insensitive(self):
+        self.file(self.source, "_INDEX/hidden.jpg")
+        self.file(self.source, "nested/.ds_store")
+        self.assertEqual(sync.inventory(self.source), {})
+        with self.assertRaisesRegex(ValueError, "Protected relative path"):
+            sync.target_path(self.source, "nested/_Index/hidden.jpg")
+        with self.assertRaisesRegex(ValueError, "Unsafe relative path"):
+            config.source_path(self.source, "_INDEX/hidden.jpg")
+        self.assertEqual(list(config.media_files(self.source)), [])
 
     def test_verify_fails_on_empty_backup_without_sampling(self):
         self.file(self.roots['master'], 'missing.jpg')

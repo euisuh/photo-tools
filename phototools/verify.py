@@ -48,7 +48,7 @@ def arguments(parser):
     parser.add_argument("--roots", help="Comma-separated roots, first is baseline (default: mounted approved roots)")
     parser.add_argument("--sample", type=int, default=200)
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--out", type=Path, default=Path(f"reports/verify_{datetime.now():%Y-%m}.html"))
+    parser.add_argument("--out", type=Path, help="Default: timestamped HTML under reports beside the config")
     parser.add_argument("--apply", action="store_true")
 
 
@@ -66,7 +66,11 @@ def run(args, parser):
             (name for name in cfg.get("approved_volumes", {}) if name in cfg["roots"]),
             key=lambda name: name != "master")
         roots = {name: cfg["roots"][name] for name in names}
-        out = config.safe_output(args.out, cfg["roots"].values())
+        for name, root in roots.items():
+            config.require_approved(cfg, name, config.volume_id(root))
+        default_out = (Path(args.config).expanduser().resolve().parent / "reports"
+                       / f"verify_{datetime.now():%Y-%m-%dT%H%M%S%f}.html")
+        out = config.safe_output(args.out or default_out, cfg["roots"].values())
         if protected(out):
             raise ValueError("Protected report path")
         report, code = verify(roots, args.sample, args.seed)
