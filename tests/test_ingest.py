@@ -1,18 +1,23 @@
 """Ingest: original names, printed results, RECOPY on stale db rows, --delete-source, grouping."""
 
 import contextlib
+from datetime import datetime, timezone
 import errno
 import hashlib
 import io
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import struct
+import subprocess
 import tempfile
 import sys
 import unittest
 from unittest.mock import patch
 
 from phototools import db, ingest, regroup, sync
+from tests.test_orient_fix import JPEG
 
 STAMP = 1_714_730_400  # 2024-05-03
 
@@ -75,6 +80,27 @@ class Ingest(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), source.read_bytes())
         self.assertEqual(list((self.root / "_index/ingest_tmp").iterdir()), [])
 
+    def test_delete_source_keeps_file_when_destination_directory_fsync_fails(self):
+        source = self.put(self.src, "a.jpg", b"photo")
+        real_fsync = os.fsync
+        directories = []
+
+        def fsync(fd):
+            ino = os.fstat(fd).st_ino
+            if self.root.stat().st_ino == ino:
+                directories.append(ino)
+                self.assertTrue(source.exists())
+                raise OSError("destination directory fsync failed")
+            real_fsync(fd)
+
+        with patch.object(ingest.os, "fsync", side_effect=fsync):
+            code, output = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(directories), 1)
+        self.assertIn("destination directory fsync failed", output)
+        self.assertEqual(source.read_bytes(), b"photo")
+        self.assertEqual(next(self.root.rglob("a.jpg")).read_bytes(), b"photo")
+
     def test_source_replaced_during_proof_drive_validation_is_kept(self):
         source = self.put(self.src, "a.jpg", b"original")
         original = ingest.config.require_approved
@@ -89,6 +115,54 @@ class Ingest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("source changed", output)
         self.assertEqual(source.read_bytes(), b"unrelated")
+
+    def test_disappearing_proof_during_uuid_validation_keeps_source(self):
+        source = self.put(self.src, "a.jpg", b"original")
+        self.assertEqual(self.run_ingest("--apply")[0], 0)
+        proof = self.root / "2024/2024-Q2 Dump/a.jpg"
+        validate = ingest.config.require_approved
+
+        def disappear(cfg, name, ident):
+            if proof.exists() and validate_again:
+                validate_again.pop()
+                if not validate_again:
+                    proof.unlink()
+            return validate(cfg, name, ident)
+
+        validate_again = [None] * 3  # discovery, destination lock, final proof check
+        with patch.object(ingest.config, "require_approved", disappear):
+            code, output = self.run_ingest("--apply", "--delete-source")
+        self.assertEqual(code, 1, output)
+        self.assertFalse(proof.exists())
+        self.assertEqual(source.read_bytes(), b"original")
+
+    @unittest.skipUnless(shutil.which("exiftool"), "exiftool not installed")
+    def test_batched_exif_uses_original_and_local_video_and_mtime(self):
+        photo = self.put(self.src, "photo.jpg", JPEG)
+        subprocess.run(["exiftool", "-overwrite_original", "-DateTimeOriginal=2024:01:01 08:05:00",
+                        "-CreateDate=2023:12:31 23:05:00", str(photo)], check=True, capture_output=True)
+
+        def atom(tag, payload):
+            return struct.pack(">I4s", len(payload) + 8, tag) + payload
+
+        # QuickTime movie header creation time in seconds from the 1904 epoch.
+        epoch = datetime(1904, 1, 1, tzinfo=timezone.utc)
+        utc = datetime(2023, 12, 31, 23, tzinfo=timezone.utc)
+        seconds = int((utc - epoch).total_seconds())
+        header = struct.pack(">5I", 0, seconds, seconds, 600, 600) + bytes(80)
+        self.put(self.src, "video.mov", atom(b"ftyp", b"qt  " + bytes(4) + b"qt  ")
+                 + atom(b"moov", atom(b"mvhd", header)))
+        self.put(self.src, "no-exif.jpg", b"no exif", utc.timestamp())
+        result = subprocess.run([sys.executable, "-m", "phototools.ingest", str(self.src),
+                                 "--config", str(self.conf), "--apply"],
+                                env={**os.environ, "TZ": "Asia/Seoul"}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with contextlib.closing(sqlite3.connect(self.dbp)) as connection:
+            self.assertEqual(connection.execute("SELECT rel_nfc, taken_local FROM file ORDER BY rel_nfc").fetchall(), [
+                ("2024/2024-Q1 Dump/no-exif.jpg", "2024-01-01T08:00:00"),
+                ("2024/2024-Q1 Dump/photo.jpg", "2024-01-01T08:05:00"),
+                ("2024/2024-Q1 Dump/video.mov", "2024-01-01T08:00:00"),
+            ])
 
     def test_original_name_collisions_and_printed_results(self):
         self.put(self.src, "IMG_1.jpg", b"one")

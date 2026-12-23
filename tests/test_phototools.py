@@ -143,6 +143,11 @@ class PhotoToolsTests(unittest.TestCase):
         batch[0]["tags"].append(("place:doha", "high", "gps"))
         self.assertEqual(group.propose(batch, 1), {"name": "2024-04-01 doha ?", "dump": False})
 
+    def test_invalid_curated_filename_keeps_valid_exif_time(self):
+        raw = {"SourceFile": str(self.root / "20240230_120000__a.jpg"),
+               "DateTimeOriginal": "2024:02:28 10:00:00", "OffsetTimeOriginal": "+09:00"}
+        self.assertEqual(exif.normalize(raw, self.root)["taken_utc"], "2024-02-28T01:00:00+00:00")
+
     def test_exif_dump_resume(self):
         paths = [self.file("a.jpg"), self.file("b.heic")]
         self.file("skip.h265")
@@ -162,6 +167,25 @@ class PhotoToolsTests(unittest.TestCase):
             paths.append(self.file("c.png"))
             self.assertEqual(exif.dump(self.root, out), 1)
         self.assertEqual(len(out.read_text().splitlines()), 3)
+
+    def test_exif_dump_refuses_linked_outputs_before_reading(self):
+        self.file("a.jpg")
+        output = self.root / "_index"
+        output.mkdir()
+        outside = self.base / "outside"
+        outside.mkdir()
+        existing = outside / "log.jsonl"
+        existing.write_text("unchanged")
+        for name, target in (("linked.jsonl", existing), ("dangling.jsonl", outside / "new.jsonl"),
+                             ("folder", outside)):
+            (output / name).symlink_to(target)
+        with patch.object(exif, "read_batch") as read:
+            for rel in ("linked.jsonl", "dangling.jsonl", "folder/new.jsonl"):
+                with self.subTest(rel=rel), self.assertRaisesRegex(ValueError, "Symlinked EXIF output"):
+                    exif.dump(self.root, output / rel)
+            read.assert_not_called()
+        self.assertEqual(existing.read_text(), "unchanged")
+        self.assertFalse((outside / "new.jsonl").exists())
 
     def test_nfc_hash_resume_and_changed_file(self):
         rel = unicodedata.normalize("NFD", "여행/도하.jpg")
@@ -237,6 +261,23 @@ class PhotoToolsTests(unittest.TestCase):
             self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), expected)
         with self.assertRaises(ValueError):
             config.source_path(self.root, "../outside.jpg")
+
+    def test_output_rejects_quarantine_and_symlink_aliases(self):
+        original = self.file("_index/quarantine/a.jpg", b"preserved")
+        alias = self.root.parent / "report.html"
+        alias.symlink_to(original)
+        for target in (original, alias):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                config.safe_output(target, [self.root])
+        self.assertEqual(original.read_bytes(), b"preserved")
+
+    def test_media_files_skips_appledouble_and_special_files(self):
+        allowed = self.file("album/a.jpg", b"photo")
+        self.file("album/._a.jpg", b"sidecar")
+        self.file("album/._metadata/hidden.jpg", b"sidecar")
+        self.file("private.h265/hidden.jpg", b"protected")
+        os.mkfifo(self.root / "album" / "pipe.jpg")
+        self.assertEqual(list(config.media_files(self.root)), [allowed])
 
     def test_cli_all_commands_local_only(self):
         raw = json.loads((FIXTURES / "exif.json").read_text())
@@ -332,8 +373,8 @@ class PhotoToolsTests(unittest.TestCase):
                 connection.commit()
                 with patch.object(metadata.os, "open", track_open):
                     report(connection, self.root / "_index/review.html", [self.root])
-                with patch("phototools.exif.subprocess.run", return_value=type("Result", (), {"stdout": json.dumps([{"SourceFile": str(self.root / 'a.jpg')}])})()):
-                    exif.dump(self.root, self.root / "_index/exif.jsonl")
+                    with patch("phototools.exif.subprocess.run", return_value=type("Result", (), {"stdout": json.dumps([{"SourceFile": str(self.root / 'a.jpg')}])})()):
+                        exif.dump(self.root, self.root / "_index/exif.jsonl")
                 group.propose([{"taken_utc": "2025-01-01T00:00:00Z"}], 15)
             finally:
                 connection.close()

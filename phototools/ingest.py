@@ -9,8 +9,7 @@ re-hashed equal, or skipped against a library file re-hashed equal now.
 
 import argparse
 from collections import defaultdict
-from datetime import datetime, timezone
-import json
+from datetime import datetime
 import os
 from pathlib import Path
 import sqlite3
@@ -21,16 +20,6 @@ from .metadata import directory_fd, writer_lock
 from .orient_fix import free_name
 from .union import move_exclusive
 from .sync import check_root, copy_new, digest, inventory, protected, target_path
-
-
-def create_date(path):
-    result = subprocess.run(["exiftool", "-json", "-CreateDate", str(path)],
-                            capture_output=True, text=True, check=False)
-    if result.returncode not in (0, 1):
-        raise RuntimeError(f"exiftool failed: {result.stderr[:300]}")
-    records = json.loads(result.stdout) if result.stdout.strip() else []
-    date = exif.timestamp(records[0].get("CreateDate")) if records else None
-    return date.replace(tzinfo=None) if date else None
 
 
 def file_identity(info):
@@ -97,7 +86,8 @@ def ingest(source, root, database, apply=False, no_exif=False, delete_source=Fal
             raise ValueError(f"Ingest source {source} overlaps photo volume {v}; refusing before any copy")
     for volume, name in mounted.items():
         config.require_approved(cfg, name, config.volume_id(volume))
-    with writer_lock(root, enabled=apply):
+    lock_roots = mounted if delete_source else (root,)
+    with writer_lock(*lock_roots, enabled=apply):
         if apply:
             config.require_approved(cfg, mounted[root], config.volume_id(root))
         return _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg)
@@ -123,8 +113,13 @@ def _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg)
     database = config.safe_output(database, [source, root])
     if protected(database):
         raise ValueError("Protected DB path")
-    rcon = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) if database.exists() else None
     files = [p for p in inventory(source).values() if p.suffix.lower()[1:] in config.EXTS]
+    dates = {}
+    if not no_exif:
+        records = exif.read_batch(files, ["-api", "QuickTimeUTC=1", "-SubSecDateTimeOriginal",
+                                         "-DateTimeOriginal", "-CreateDate", "-OffsetTimeOriginal"])
+        dates = {Path(raw["SourceFile"]): exif.capture_time(raw) for raw in records}
+    rcon = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) if database.exists() else None
     copies, skips, errors, proven, kept, planned, fresh = [], [], [], [], [], set(), {}
     directories = {}
     connection = db.connect(database, [source, root]) if apply else None
@@ -154,10 +149,9 @@ def _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg)
                     kept.append(f"KEPT    {path} (duplicate unverified: library copy is on a volume that is not mounted)")
                     continue
             stat = path.stat()
-            date = None if no_exif else create_date(path)
-            local = date or datetime.fromtimestamp(stat.st_mtime)  # camera-local wall time
-            date = date or datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-            folder = f"{date.year}/{date.year}-Q{(date.month - 1) // 3 + 1} Dump"
+            date = dates.get(path)
+            local = date.replace(tzinfo=None) if date else datetime.fromtimestamp(stat.st_mtime)
+            folder = f"{local.year}/{local.year}-Q{(local.month - 1) // 3 + 1} Dump"
             name = config.nfc(path.name)  # original name kept; collisions get _2, _3
             rel, number, duplicate = f"{folder}/{name}", 1, None
             staged = None
@@ -222,19 +216,42 @@ def _ingest(source, root, database, apply, no_exif, delete_source, mounted, cfg)
                 continue
             # Re-prove right now: the specific library copy and the source both hash to sha,
             # and they are two different files.
+            why = None
             try:
-                why = ("library copy is the source itself" if same_file(lib, path)
-                       else "library copy changed or missing" if not (Path(lib).is_file() and digest(Path(lib)) == sha)
-                       else "source changed" if digest(path) != sha else None)
-                if why is None:
-                    proof_root = next(parent for parent in Path(lib).resolve().parents if parent in mounted)
-                    config.require_approved(cfg, mounted[proof_root], config.volume_id(proof_root))
-                    with directory_fd(path.parent) as parent:
+                lib = Path(lib)
+                proof_root = next(parent for parent in lib.parents if parent in mounted)
+                with directory_fd(lib.parent) as proof, directory_fd(path.parent) as parent:
+                    before = os.stat(lib.name, dir_fd=proof, follow_symlinks=False)
+                    if (not S_ISREG(before.st_mode) or same_file(lib, path) or digest(lib) != sha):
+                        why = "library copy changed or missing"
+                    elif digest(path) != sha:
+                        why = "source changed"
+                    else:
+                        config.require_approved(cfg, mounted[proof_root], config.volume_id(proof_root))
                         current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                         if file_identity(current) != source_identity or not S_ISREG(current.st_mode):
                             why = "source changed"
+                        elif file_identity(lib.lstat()) != file_identity(before):
+                            why = "library copy changed or missing"
+                        elif file_identity(path.lstat()) != source_identity:
+                            why = "source changed"
                         else:
+                            # Persist the copy and every directory entry that leads to it.
+                            with lib.open("rb") as stream:
+                                if file_identity(os.fstat(stream.fileno())) != file_identity(before):
+                                    raise OSError("library copy changed before fsync")
+                                os.fsync(stream.fileno())
+                            for directory in lib.parents:
+                                with directory_fd(directory) as entry:
+                                    os.fsync(entry)
+                                if directory == proof_root:
+                                    break
+                            config.require_approved(cfg, mounted[proof_root], config.volume_id(proof_root))
+                            if file_identity(lib.lstat()) != file_identity(before) or file_identity(path.lstat()) != source_identity:
+                                raise OSError("library copy or source changed during fsync")
                             os.unlink(path.name, dir_fd=parent)
+            except FileNotFoundError as error:
+                why = f"library copy or source changed or missing ({error})"
             except StopIteration:
                 why = "library copy is outside approved volumes"
             except (OSError, ValueError) as error:

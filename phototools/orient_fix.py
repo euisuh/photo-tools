@@ -15,6 +15,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -25,7 +26,7 @@ from .ledger import HEX, add_row
 from .metadata import atomic_output, metadata_open, writer_lock
 from .regroup import FILES, IDX, now, rd, wr
 from .sync import check_root, digest, target_path
-from .union import fold, move_exclusive, quarantine, state_row
+from .union import fold, move_exclusive, quarantine, rename_exclusive, state_row
 
 ROT = {1: "ccw90", 2: "180", 3: "cw90"}        # scan class -> proposed rotation
 EXIF = {"ccw90": "8", "180": "3", "cw90": "6"}  # rotation -> EXIF Orientation value
@@ -263,10 +264,11 @@ def free_name(directory, name):
 
 
 def move_aside(src, dest):
-    """Move that can never replace `dest`: union.move_exclusive links atomically (EEXIST if `dest` appeared)
-    or, where links are unsupported (exFAT), makes an exclusive copy; the source goes only after `dest`
-    re-hashes equal. No check-then-rename window."""
-    move_exclusive(src, dest)
+    """Publish or quarantine with a single exclusive rename on macOS."""
+    if sys.platform == "darwin":
+        rename_exclusive(src, dest)
+    else:
+        move_exclusive(src, dest)
 
 
 def copy_exclusive(src, dest):

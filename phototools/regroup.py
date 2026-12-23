@@ -12,7 +12,6 @@ import html
 import re
 import sqlite3
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from . import config, db
@@ -31,6 +30,7 @@ FILES = {
     "deleted": ("deleted_seen.csv", ["ts", "rel", "sha256"]),
 }
 DUMP = re.compile(r"(^|/)\d{4}-Q\d( Pa)? Dump/")
+TITLED = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\S")
 SKIP = re.compile(r"kakao|카카오", re.I)
 NAME = re.compile(r"^(\d{4})(\d\d)(\d\d)_\d{6}__")
 LEGACY_CELLS = ("master", "euisuh", "t7")
@@ -42,7 +42,7 @@ def move_exclusive(old, new, sha=None):
 
 
 def now():
-    return time.strftime("%Y-%m-%dT%H:%M:%S")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def rd(root, key, volumes=()):
@@ -58,7 +58,7 @@ def rd(root, key, volumes=()):
             r["new_sha256"], r["reason"] = r.get("new_sha256") or "", r.get("reason") or ""
             for c in (*LEGACY_CELLS, *volumes):
                 r[c] = r.get(c) or ""
-            if r["origin"] in r:
+            if r["origin"] in r and r["op"] != "restore":
                 r[r["origin"]] = "done"
     return rows
 
@@ -226,7 +226,9 @@ def clusters(cfg):
         # Pre-cutoff exception: scans/old cameras have no GPS and no indexed time, so use the
         # filename prefix time (written from EXIF originally).
         name_time = pre2010_time(base, cutoff) if use_name and not r["taken_utc"] and not r["taken_local"] else None
-        if DUMP.search(r["rel_nfc"]) and not SKIP.search(r["rel_nfc"]) and (prefixed or r["taken_local"] or name_time):
+        if (DUMP.search(r["rel_nfc"]) and not SKIP.search(r["rel_nfc"])
+                and not any(TITLED.match(part) for part in Path(r["rel_nfc"]).parts[:-1])
+                and (prefixed or r["taken_local"] or name_time)):
             d = dict(r)
             t = timestamp(r["taken_utc"]) if r["taken_utc"] else timestamp(r["taken_local"] or name_time)
             # one naive time scale for clustering: UTC when known, else camera-local wall time
@@ -276,7 +278,7 @@ def _plan(cfg, master, apply):
     if apply:
         _detect(cfg, master, True)
     found = clusters(cfg)
-    taken, groups, items, moved = set(), rd(master, "groups"), [], 0
+    taken, groups, items, moved, missing = set(), rd(master, "groups"), [], 0, 0
     for c in found:
         y, name = name_for(c, taken)
         folder = f"{y}/{name}"
@@ -289,15 +291,28 @@ def _plan(cfg, master, apply):
         if apply:
             dest = target_path(master, folder)
             dest.mkdir(parents=True, exist_ok=True)
+            count = 0
             for r in c:
-                src, dst = target_path(master, r["rel_nfc"]), dest / r["rel_nfc"].rsplit("/", 1)[-1]
-                if src.is_file() and not dst.exists():
+                src = target_path(master, r["rel_nfc"])
+                if not src.is_file():
+                    print(f"SKIP    {r['rel_nfc']}: source missing")
+                    missing += 1
+                    continue
+                name_part = Path(r["rel_nfc"]).name
+                basename = Path(name_part)
+                number = 1
+                while True:
                     try:
-                        move_exclusive(src, dst)
-                        moved += 1
+                        move_exclusive(src, dest / name_part)
                     except FileExistsError:
-                        pass
-            groups.append({"folder": folder, "auto_name": name, "state": "applied", "n": len(c), "created": now()})
+                        number += 1
+                        name_part = f"{basename.stem}_{number}{basename.suffix}"
+                    else:
+                        count += 1
+                        break
+            moved += count
+            if count:
+                groups.append({"folder": folder, "auto_name": name, "state": "applied", "n": count, "created": now()})
     total = sum(len(c) for _, c in items)
     print(f"{'applied' if apply else 'plan'}: {len(items)} groups, {total} files{f', moved {moved}' if apply else ''}")
     if apply:
@@ -314,6 +329,7 @@ def _plan(cfg, master, apply):
                        f'<h1>{len(items)} groups, {total} files</h1><table border=1 cellpadding=4>'
                        f'<tr><th>folder<th>files<th>first<th>last</tr>{rows}</table>')
         print(f"review page: {out}")
+    return int(missing > 0)
 
 
 def replay(cfg, name, apply=False):
@@ -449,7 +465,7 @@ def run(a, p):
         elif a.command == "plan":
             plan(cfg, False)
         elif a.command == "apply":
-            plan(cfg, True)
+            return plan(cfg, True)
         elif a.command == "replay":
             name = a.to or p.error("--to required")
             if name == "master":

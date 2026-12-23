@@ -8,13 +8,15 @@ Plan CSVs: delete `path,keeper[,sha256][,reason]`; replace `path,old_sha256,new_
 """
 
 import csv
-from . import config
+import json
+import os
 from pathlib import PurePosixPath
 import re
-from .metadata import writer_lock
+from . import config
+from .metadata import directory_fd, metadata_open, writer_lock
 from .regroup import IDX, now, rd, wr
 from .sync import check_root, digest, target_path
-from .union import copy_name, fold, move_exclusive, quarantine, tombstones
+from .union import copy_name, fold, move_exclusive, quarantine, quarantine_receipt, tombstones
 
 HEX = re.compile(r"^[0-9a-f]{64}$")
 
@@ -60,35 +62,51 @@ def _delete(master, plan, apply):
             sha = digest(pf)
             if digest(kf) != sha or r.get("sha256", sha) not in ("", sha):
                 raise ValueError("keeper or planned sha256 differs from the file")
+            if (fold(k), sha) in dead:
+                raise ValueError("keeper is itself pending deletion")
         except (ValueError, OSError) as error:
             print(f"SKIP    {p}: {error}")
             bad += 1
             continue
+        todo.append((p, k, sha, pf.stat().st_size, r.get("reason") or "duplicate"))
+    if len(paths) != len(rows):
+        raise ValueError("Duplicate normalized paths in delete plan")
+    for p, k, sha, _, _ in todo:
         old = dead.get((fold(p), sha))
         print(f"{'DELETE' if apply else 'WOULD DELETE':<7} {p} (sha {sha[:8]}, keeper {k})"
               + (" [already in ledger]" if old and old["op"] == "delete" else ""))
-        todo.append((p, k, sha, pf.stat().st_size, r.get("reason") or "duplicate"))
     if apply and todo:
         mine = []
         for p, k, sha, size, why in todo:  # ledger first: a crash leaves the row, a rerun finishes the move
             row = dead.get((fold(p), sha))
             mine.append(row if row and row["op"] == "delete" else add_row(ledger, "delete", p, k, sha, size, "", reason=why))
         wr(master, "ledger", ledger)
-        notes = []
-        for (p, k, sha, size, why), row in zip(todo, mine):
-            pf, kf = target_path(master, p), target_path(master, k)
-            if pf.samefile(kf) or digest(pf) != sha or digest(kf) != sha:
-                raise OSError(f"changed since check, left alone: {p}")
-            quarantine(master, p, notes, sha)
-            row["master"] = "done"
-        wr(master, "ledger", ledger)
-        gone = {p for p, *_ in todo}
-        state = rd(master, "state")
-        if state:
-            wr(master, "state", [s for s in state if s["rel"] not in gone])
-        wr(master, "deleted", rd(master, "deleted") + [{"ts": now(), "rel": p, "sha256": sha} for p, _, sha, *_ in todo])
+        notes, completed = [], []
+        try:
+            for (p, k, sha, size, why), row in zip(todo, mine):
+                try:
+                    pf, kf = target_path(master, p), target_path(master, k)
+                    if pf.samefile(kf) or digest(pf) != sha or digest(kf) != sha:
+                        raise ValueError("changed since check; left alone")
+                except (OSError, ValueError) as error:
+                    print(f"SKIP    {p}: {error}")
+                    bad += 1
+                    continue
+                quarantine(master, p, notes, sha, delete_row=row)
+                row["master"] = "done"
+                completed.append((p, sha))
+        finally:
+            wr(master, "ledger", ledger)
+            gone = {p for p, _ in completed}
+            state = rd(master, "state")
+            if gone and state:
+                wr(master, "state", [s for s in state if s["rel"] not in gone])
+            if completed:
+                wr(master, "deleted", rd(master, "deleted") + [
+                    {"ts": now(), "rel": p, "sha256": sha} for p, sha in completed])
         print("\n".join(notes))
-    print(f"ledger-delete: {'quarantined' if apply else 'would quarantine'} {len(todo)}, skipped {bad}"
+    count = len(completed) if apply and todo else len(todo)
+    print(f"ledger-delete: {'quarantined' if apply else 'would quarantine'} {count}, skipped {bad}"
           + ("" if apply else " (dry run; --apply to execute on the master, other drives follow via union sync)"))
     return bad
 
@@ -141,20 +159,60 @@ def restore(cfg, rel, sha, apply=False):
 
 
 def _restore(master, rel, sha, apply):
+    sha = sha.strip().lower()
+    if not HEX.fullmatch(sha):
+        raise ValueError("sha256 must be 64 hex chars")
     ledger = rd(master, "ledger")
     row = tombstones(ledger).get((fold(rel), sha))
-    if not row or row["op"] != "delete":
-        raise ValueError(f"no active delete tombstone for {rel} {sha[:8]}")
     qdir = master / IDX / "quarantine"
-    if not HEX.fullmatch(sha) or (master / IDX).is_symlink() or qdir.is_symlink():
+    if (master / IDX).is_symlink() or qdir.is_symlink():
         raise ValueError("Unsafe quarantine lookup")
-    found = [q for q in sorted(qdir.glob(f"{sha[:8]}_*")) if not q.is_symlink() and q.is_file() and digest(q) == sha] if qdir.is_dir() else []
-    if not found:
-        raise ValueError(f"{sha[:8]} not in the master's quarantine")
-    dest = rel if not target_path(master, rel).exists() else copy_name(rel, "restore", sha)
-    print(f"{'RESTORE' if apply else 'WOULD RESTORE'} {found[0].name} -> {dest}")
+    previous = next((r for r in reversed(ledger) if r["origin"] == "master"
+                     and fold(r["old_rel"]) == fold(rel) and r["sha256"] == sha), None)
+    pending = previous if not row and previous and previous["op"] == "restore" and not previous["master"] else None
+    if pending:
+        dest = pending["new_rel"]
+        target = target_path(master, dest)
+        if target.exists():
+            if not target.is_file() or digest(target) != sha:
+                raise ValueError(f"pending restore destination has different content: {dest}")
+            print(f"{'RESTORE' if apply else 'WOULD RESTORE'} {dest} (already published)")
+            if apply:
+                pending["master"] = "done"
+                wr(master, "ledger", ledger)
+            return 0
+    elif row and row["op"] == "delete":
+        dest = rel if not target_path(master, rel).exists() else copy_name(rel, "restore", sha)
+        target = target_path(master, dest)
+        if target.exists():
+            raise FileExistsError(target)
+    else:
+        raise ValueError(f"no active delete tombstone for {rel} {sha[:8]}")
+    delete_row = row
+    if pending:
+        delete_row = next((r for r in reversed(ledger[:ledger.index(pending)]) if r["op"] == "delete"
+                           and fold(r["old_rel"]) == fold(rel) and r["sha256"] == sha), None)
+    try:
+        if delete_row is None:
+            raise FileNotFoundError
+        with metadata_open(quarantine_receipt(master, delete_row), "r") as stream:
+            proof = json.load(stream)
+    except FileNotFoundError:
+        raise ValueError(f"No quarantine receipt for {rel}; recover legacy deletes manually") from None
+    name = proof.get("name")
+    if not isinstance(name, str) or not name.startswith(f"{sha[:8]}_") or PurePosixPath(name).name != name:
+        raise ValueError("Invalid quarantine receipt")
+    source = qdir / name
+    if source.is_symlink() or not source.is_file() or source.stat().st_ino != proof.get("ino") or digest(source) != sha:
+        raise ValueError(f"Recorded quarantine copy missing or changed: {name}")
+    print(f"{'RESTORE' if apply else 'WOULD RESTORE'} {name} -> {dest}")
     if apply:
-        move_exclusive(found[0], target_path(master, dest), sha)
-        add_row(ledger, "restore", rel, dest, sha, target_path(master, dest).stat().st_size, "done")
+        if not pending:
+            pending = add_row(ledger, "restore", rel, dest, sha, source.stat().st_size, "")
+            wr(master, "ledger", ledger)
+        with directory_fd(master / IDX) as index:
+            os.fsync(index)
+        move_exclusive(source, target, sha)
+        pending["master"] = "done"
         wr(master, "ledger", ledger)
     return 0

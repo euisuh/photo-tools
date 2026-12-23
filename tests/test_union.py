@@ -7,7 +7,10 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,7 +18,7 @@ import unicodedata
 import unittest
 from unittest.mock import patch
 
-from phototools import cli, ledger, regroup, sync, union
+from phototools import cli, db, ingest, ledger, regroup, sync, union
 
 # Keep volume discovery away from the real /Volumes (also under `discover -s tests`).
 os.environ.setdefault("PHOTO_TOOLS_VOLUMES_DIR", tempfile.mkdtemp(prefix="no-volumes-"))
@@ -140,6 +143,64 @@ class Union(unittest.TestCase):
                     write()
         self.assertEqual(media.read_bytes(), A)
         self.assertFalse((self.r["t7"] / "a.jpg").exists())
+
+    def test_writer_lock_recovers_after_child_exits(self):
+        root = self.r["master"]
+        result = subprocess.run([sys.executable, "-c",
+                                 "import os, sys; from phototools.metadata import writer_lock\n"
+                                 "with writer_lock(sys.argv[1]): os._exit(86)", str(root)], timeout=10)
+        self.assertEqual(result.returncode, 86)
+        lock = root / "_index/orient.lock"
+        pid = lock.read_text()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), union.writer_lock(root):
+            self.assertEqual(lock.read_text(), str(os.getpid()))
+        self.assertIn(f"recorded PID {pid!r}", output.getvalue())
+        self.assertFalse(lock.exists())
+
+    def test_first_sync_queues_verified_t7_import_and_preserves_capture_time(self):
+        card = self.base / "card"
+        card.mkdir()
+        (card / "original.jpg").write_bytes(A)
+        os.utime(card / "original.jpg", (STAMP, STAMP))
+        database = self.cfg["paths"]["index_db"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ingest.ingest(card, self.r["t7"], database, True, True, cfg=self.cfg), 0)
+        rel, = self.tree("t7")
+        self.put("master", "pre-existing.jpg", B)
+        self.run_union(["master", "t7"])
+        self.assertEqual([(r["op"], r["rel"], r["sha256"]) for r in regroup.rd(self.r["master"], "pending")],
+                         [("new", rel, sha(A))])
+        with contextlib.closing(db.connect(database)) as con:
+            rows = con.execute("SELECT root,sha256,taken_local FROM file WHERE rel_nfc=? ORDER BY root", (rel,)).fetchall()
+            self.assertEqual([row["root"] for row in rows], [str(self.r[v]) for v in ("master", "t7")])
+            self.assertTrue(rows[0]["taken_local"])
+            self.assertEqual(tuple(rows[0])[1:], tuple(rows[1])[1:])
+            db.index(con, self.r["master"])
+            self.assertEqual(con.execute("SELECT taken_local FROM file WHERE root=? AND rel_nfc=?",
+                                         (str(self.r["master"]), rel)).fetchone()[0], rows[1]["taken_local"])
+        self.run_union(["master", "t7"])
+        self.assertEqual(len(regroup.rd(self.r["master"], "pending")), 1)
+
+    def test_capture_time_does_not_follow_changed_content(self):
+        rel = "trip/original.jpg"
+        self.put("t7", rel, B)
+        with contextlib.closing(db.connect(self.cfg["paths"]["index_db"])) as con, con:
+            con.execute("INSERT INTO file(root,rel_nfc,sha256,taken_local) VALUES(?,?,?,?)",
+                        (str(self.r["t7"]), rel, sha(A), "2023-11-14T12:00:00"))
+        self.run_union(["master", "t7"])
+        with contextlib.closing(db.connect(self.cfg["paths"]["index_db"])) as con:
+            self.assertIsNone(con.execute("SELECT taken_local FROM file WHERE root=?",
+                                          (str(self.r["master"]),)).fetchone())
+
+    def test_metadata_copy_tolerates_exfat_timestamp_rounding(self):
+        for v, mtime in (("master", STAMP + 1), ("euisuh", STAMP)):
+            metadata = self.r[v] / "_index/tags.csv"
+            metadata.write_bytes(A)
+            os.utime(metadata, (mtime, mtime))
+        with patch.object(union, "copy_metadata", wraps=union.copy_metadata) as copy:
+            self.run_union(["master", "euisuh"])
+        self.assertFalse(any(call.args[0].name == "tags.csv" for call in copy.call_args_list))
 
     def test_same_inode_size_and_mtime_edit_changes_cached_hash(self):
         self.baseline(["master", "t7"], {"a.jpg": A})
@@ -839,6 +900,56 @@ class Union(unittest.TestCase):
         self.assertFalse((self.r["t7"] / "_index/quarantine").exists())
 
 
+    def test_copy_retries_after_source_with_stale_cache_is_corrupt(self):
+        self.baseline(["master", "t7"], {"photo.jpg": A})
+        path = self.r["master"] / "photo.jpg"
+        stamp = path.stat()
+        path.write_bytes(bytes([A[0] ^ 1]) + A[1:])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        # Simulate a media fault invisible to the OS metadata cache key, including ctime.
+        [row] = regroup.rd(self.r["master"], "state")
+        row["ctime_ns"] = path.stat().st_ctime_ns
+        regroup.wr(self.r["master"], "state", [row])
+        result = self.run_union(["master", "t7", "euisuh"])
+        [action] = result["actions"]
+        self.assertEqual((action["status"], action["src_vol"]), ("done", "t7"))
+        self.assertEqual(self.tree("euisuh"), {"photo.jpg": sha(A)})
+        self.assertEqual(regroup.rd(self.r["master"], "state"), [])
+        self.assertEqual(len(self.quarantined("euisuh")), 1)
+
+    def test_corrupt_only_source_leaves_unrelated_copy_and_invalidates_cache(self):
+        self.baseline(["master", "t7"], {"bad.jpg": A})
+        (self.r["t7"] / "bad.jpg").unlink()
+        path = self.r["master"] / "bad.jpg"
+        path.write_bytes(bytes([A[0] ^ 1]) + A[1:])
+        stamp = path.stat()
+        [cached] = regroup.rd(self.r["master"], "state")
+        cached.update(mtime_ns=stamp.st_mtime_ns, ctime_ns=stamp.st_ctime_ns)
+        regroup.wr(self.r["master"], "state", [cached])
+        self.put("master", "good.jpg", B)
+        result = self.run_union(["master", "t7"])
+        self.assertEqual([a["status"] for a in result["actions"]], ["changed", "done"])
+        self.assertIn("no source matches", result["unplaced"][0])
+        self.assertEqual(self.tree("t7"), {"good.jpg": sha(B)})
+        self.assertEqual([r["rel"] for r in regroup.rd(self.r["master"], "state")], ["good.jpg"])
+
+    def test_verify_accepts_synchronized_path_conflict(self):
+        self.put("master", "photo.jpg", A)
+        self.put("t7", "photo.jpg", B)
+        self.run_union(["master", "t7"])
+        code, report = self.run_cli("verify", "--roots", "master,t7", "--sample", "10")
+        self.assertEqual(code, 0, report)
+        self.assertIn("missing-content 0", report)
+
+    def test_move_keeps_original_when_destination_directory_sync_fails(self):
+        source = self.put("master", "original.jpg", A)
+        target = source.parent / "album" / "photo.jpg"
+        with patch.object(os, "fsync", side_effect=OSError("no directory sync")):
+            with self.assertRaisesRegex(OSError, "no directory sync"):
+                union.move_exclusive(source, target)
+        self.assertEqual(source.read_bytes(), A)
+        self.assertEqual(target.read_bytes(), A)
+
     # ledger: delete / replace / restore tombstones
     def csv_plan(self, head, *rows):
         plan = self.base / "plan.csv"
@@ -894,6 +1005,30 @@ class Union(unittest.TestCase):
         self.assertEqual(self.ledger("euisuh")[0]["euisuh"], "done")
         self.assertEqual(self.quarantined("euisuh"), [f"{sha(A)[:8]}_p2.jpg"])
 
+    def test_delete_rejects_duplicate_normalized_paths_as_a_batch(self):
+        rel = "trip/Café.jpg"
+        self.put("master", rel, A)
+        self.put("master", "keeper.jpg", A)
+        alias = unicodedata.normalize("NFD", "trip/./CAFÉ.JPG")
+        plan = self.csv_plan("path,keeper", (rel, "keeper.jpg"), (alias, "keeper.jpg"))
+        with self.assertRaisesRegex(ValueError, "Duplicate normalized paths"):
+            self.quiet(ledger.delete, plan, True)
+        self.assertEqual(self.ledger("master"), [])
+        self.assertEqual(self.tree("master"), {rel: sha(A), "keeper.jpg": sha(A)})
+
+    def test_delete_refuses_tombstoned_keeper_still_on_disk(self):
+        self.put("master", "a.jpg", A)
+        self.put("master", "keeper.jpg", A)
+        rows = []
+        ledger.add_row(rows, "delete", "keeper.jpg", "other.jpg", sha(A), len(A), "")
+        regroup.wr(self.r["master"], "ledger", rows)
+        code, output = self.run_cli("ledger-delete", "--plan",
+                                    str(self.csv_plan("path,keeper", ("a.jpg", "keeper.jpg"))), "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("keeper is itself pending deletion", output)
+        self.assertEqual(self.tree("master"), {"a.jpg": sha(A), "keeper.jpg": sha(A)})
+        self.assertEqual(len(self.ledger("master")), 1)
+
     def test_delete_refused_without_keeper(self):
         self.baseline(["master", "t7"], {"d/p2.jpg": A})
         self.raw_delete("master", "d/p2.jpg", "d/p1.jpg", A)
@@ -935,6 +1070,167 @@ class Union(unittest.TestCase):
         self.assertEqual(self.tree("t7")["d/p2.jpg"], sha(B))
         self.assertEqual(self.quarantined("t7"), [])
         self.assertEqual(self.tree("master"), {"d/p1.jpg": sha(A), "d/p2.jpg": sha(B)})
+
+    def test_clock_rollback_does_not_revive_delete(self):
+        rows = []
+        delete = ledger.add_row(rows, "delete", "p.jpg", "keeper.jpg", sha(A), len(A), "done")
+        restore = ledger.add_row(rows, "restore", "p.jpg", "p.jpg", sha(A), len(A), "done")
+        delete.update(seq=5, ts="2026-12-24T10:00:00")
+        restore.update(seq=6, ts="2026-12-24T05:00:00")
+        merged, _ = union.merge_ledgers([("t7", [delete]), ("master", [restore, delete])])
+        self.assertEqual([row["op"] for row in merged], ["delete", "restore"])
+        self.assertEqual(union.tombstones(merged), {})
+        self.assertEqual(union.tombstones(list(reversed(merged))), {})
+
+    def test_low_space_refuses_apply_before_saving_plans(self):
+        self.put("master", "a.jpg", A)
+        stat = shutil.disk_usage(self.base)
+        with patch.object(union.shutil, "disk_usage",
+                          side_effect=lambda root: stat._replace(free=len(A)) if root == self.r["t7"] else stat):
+            self.assertEqual([a["kind"] for a in self.run_union(["master", "t7"], False)["actions"]], ["copy"])
+            with self.assertRaisesRegex(OSError, "Insufficient space.*t7"):
+                self.run_union(["master", "t7"])
+        self.assertEqual(self.tree("t7"), {})
+        for vol in ("master", "t7"):
+            self.assertFalse((self.r[vol] / "_index/union/plan.json").exists())
+            self.assertFalse((self.r[vol] / "_index/union/journal.jsonl").exists())
+
+    def test_edit_then_rename_replays_without_resurrecting_old_path(self):
+        old, new = "x/p.jpg", "y/p.jpg"
+        self.baseline(["master", "t7"], {old: A})
+        self.put("master", old, B)
+        plan = self.csv_plan("path,old_sha256,new_sha256", (old, sha(A), sha(B)))
+        self.quiet(ledger.replace, plan, True)
+        self.mv("master", old, new)
+        self.assertEqual([a["kind"] for a in self.run_union(["master", "t7"])["actions"]], ["replace", "move"])
+        for vol in ("master", "t7"):
+            self.assertEqual(self.tree(vol), {new: sha(B)})
+        self.assertEqual(self.quarantined("t7"), [f"{sha(A)[:8]}_p.jpg"])
+        self.assertEqual(self.run_union(["master", "t7"])["actions"], [])
+
+    def test_offline_drive_replays_edit_rename_undo_and_rename(self):
+        old, intermediate, new = "x/p.jpg", "y/p.jpg", "z/p.jpg"
+        names = ["master", "t7", "euisuh"]
+        self.baseline(names, {old: A})
+        self.put("master", old, B)
+        self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", (old, sha(A), sha(B))), True)
+        for source, target in ((old, intermediate), (intermediate, old), (old, new)):
+            self.mv("master", source, target)
+            self.run_union(["master", "euisuh"])
+        result = self.run_union(names)
+        self.assertEqual(result["move_conflicts"], [])
+        for name in names:
+            self.assertEqual(self.tree(name), {new: sha(B)})
+        self.assertEqual(self.run_union(names)["actions"], [])
+
+    def test_offline_drive_replays_replacement_chain_across_rename(self):
+        old, new = "x/p.jpg", "y/p.jpg"
+        names = ["master", "t7", "euisuh"]
+        self.baseline(names, {old: A})
+        for rel, before, after in ((old, A, B), (new, B, N)):
+            self.put("master", rel, after)
+            plan = self.csv_plan("path,old_sha256,new_sha256", (rel, sha(before), sha(after)))
+            self.quiet(ledger.replace, plan, True)
+            if rel == old:
+                self.mv("master", old, new)
+                self.run_union(["master", "euisuh"])
+        result = self.run_union(names)
+        self.assertEqual(result["move_conflicts"], [])
+        for name in names:
+            self.assertEqual(self.tree(name), {new: sha(N)})
+        self.assertEqual(self.quarantined("t7"), [f"{sha(A)[:8]}_p.jpg"])
+        self.assertCountEqual(self.quarantined("euisuh"), [f"{sha(A)[:8]}_p.jpg", f"{sha(B)[:8]}_p.jpg"])
+        self.assertEqual(self.run_union(names)["actions"], [])
+
+    def test_offline_drive_replays_replacement_across_backup_rename(self):
+        old, new = "x/p.jpg", "y/p.jpg"
+        names = ["master", "t7", "euisuh"]
+        self.baseline(names, {old: A})
+        self.put("master", old, B)
+        with patch.object(ledger, "now", return_value="2026-12-24T10:00:00Z"):
+            self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", (old, sha(A), sha(B))), True)
+        self.run_union(["master", "t7"])
+        self.mv("t7", old, new)
+        with patch.object(union, "now", return_value="2026-12-24T05:00:00Z"):
+            self.run_union(["master", "t7"])
+        self.put("master", new, N)
+        with patch.object(ledger, "now", return_value="2026-12-24T01:00:00Z"):
+            self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", (new, sha(B), sha(N))), True)
+        self.run_union(names)
+        for name in names:
+            self.assertEqual(self.tree(name), {new: sha(N)})
+        self.assertEqual(self.run_union(names)["actions"], [])
+
+    def test_restore_uses_delete_receipt_and_keeps_other_quarantine_copy(self):
+        path = "d/p.jpg"
+        self.put("master", path, A)
+        self.put("master", "keeper.jpg", A)
+        q = self.r["master"] / "_index/quarantine" / f"{sha(A)[:8]}_p.jpg"
+        q.parent.mkdir()
+        q.write_bytes(A)
+        self.quiet(ledger.delete, self.csv_plan("path,keeper", (path, "keeper.jpg")), True)
+        self.quiet(ledger.restore, path, sha(A).upper(), True)
+        self.assertEqual(self.quarantined("master"), [q.name])
+        self.assertEqual(self.tree("master")[path], sha(A))
+
+    def test_restore_can_resume_on_either_side_of_the_move(self):
+        for after_move in (False, True):
+            with self.subTest(after_move=after_move):
+                old = f"d/{after_move}.jpg"
+                self.put("master", old, A)
+                self.put("master", "keeper.jpg", A)
+                self.quiet(ledger.delete, self.csv_plan("path,keeper", (old, "keeper.jpg")), True)
+                move = ledger.move_exclusive
+
+                def crash(source, dest, digest):
+                    if after_move:
+                        move(source, dest, digest)
+                    raise OSError("injected restore interruption")
+
+                with patch.object(ledger, "move_exclusive", side_effect=crash):
+                    with self.assertRaisesRegex(OSError, "injected restore interruption"):
+                        self.quiet(ledger.restore, old, sha(A), True)
+                self.assertNotIn((union.fold(old), sha(A)), union.tombstones(self.ledger("master")))
+                self.quiet(ledger.restore, old, sha(A), True)
+                self.assertEqual(self.tree("master")[old], sha(A))
+                rows = [r for r in self.ledger("master") if r["op"] == "restore" and r["old_rel"] == old]
+                self.assertEqual([r["master"] for r in rows], ["done"])
+        self.run_union(["master", "t7"])
+        self.assertEqual(self.tree("master"), self.tree("t7"))
+
+    def test_seeded_ledger_histories_converge_after_partial_sync_and_crash(self):
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                rng = random.Random(seed)
+                old, new, keeper = (f"{seed}/{name}.jpg" for name in ("old", "new", "keeper"))
+                original = rng.randbytes(64)
+                edited = rng.randbytes(64)
+                names = ["master", "t7", "euisuh"]
+                self.baseline(names, {old: original, keeper: original})
+                backup = rng.choice(names[1:])
+                with patch.object(ledger, "now", return_value="2026-12-24T10:00:00Z") as clock:
+                    self.quiet(ledger.delete, self.csv_plan("path,keeper", (old, keeper)), True)
+                    self.run_union(["master", backup])
+                    clock.return_value = "2026-12-24T05:00:00Z"
+                    self.quiet(ledger.restore, old, sha(original), True)
+                    if rng.choice((True, False)):
+                        self.run_union(["master", backup])
+                    self.put("master", old, edited)
+                    plan = self.csv_plan("path,old_sha256,new_sha256", (old, sha(original), sha(edited)))
+                    clock.return_value = "2026-12-24T01:00:00Z"
+                    self.quiet(ledger.replace, plan, True)
+                self.mv("master", old, new)
+                rng.shuffle(names)
+                with patch.object(union, "copy_new", side_effect=OSError("injected interruption")):
+                    with self.assertRaisesRegex(OSError, "injected interruption"):
+                        self.run_union(names)
+                self.run_union(names)
+                for vol in names:
+                    self.assertEqual(self.tree(vol)[new], sha(edited))
+                    self.assertEqual(self.tree(vol)[keeper], sha(original))
+                    self.assertNotIn(old, self.tree(vol))
+                    self.assertEqual(self.tree(vol), self.tree("master"))
+                self.assertEqual(self.run_union(names)["actions"], [])
 
     def test_replace_old_to_new_keeps_old_in_quarantine(self):
         self.baseline(["master", "t7"], {"x/p.jpg": A})

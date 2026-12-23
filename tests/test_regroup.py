@@ -22,6 +22,35 @@ def put(root, rel, data):
 
 
 class Regroup(unittest.TestCase):
+    def test_apply_disambiguates_basenames_and_skips_titled_ancestors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = make(Path(folder).resolve())
+            cfg["grouping"]["min_cluster_files"] = 2
+            master = cfg["roots"]["master"]
+            paths = {
+                "2024/2024-Q4 Dump/IMG_0001.HEIC": b"first",
+                "2025/2025-Q1 Dump/IMG_0001.HEIC": b"second",
+                "2025/2025-Q1 Dump/2025-01-01 Family/IMG_0002.HEIC": b"album",
+                "2025/2025-01-01 Holiday/2025-Q1 Dump/IMG_0003.HEIC": b"nested",
+            }
+            connection = db.connect(cfg["paths"]["index_db"])
+            self.addCleanup(connection.close)
+            with connection:
+                for i, (rel, data) in enumerate(paths.items()):
+                    put(master, rel, data)
+                    connection.execute("INSERT INTO file(root,rel_nfc,sha256,taken_local) VALUES(?,?,?,?)",
+                                       (str(master), rel, regroup.digest(master / rel), f"2025-01-01T00:0{i}:00"))
+            regroup.init_state(cfg)
+            self.assertEqual(regroup.plan(cfg, True), 0)
+            group, = regroup.rd(master, "groups")
+            self.assertEqual(group["n"], "2")
+            dest = master / group["folder"]
+            self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()},
+                             {"IMG_0001.HEIC": b"first", "IMG_0001_2.HEIC": b"second"})
+            self.assertEqual(len(regroup.rd(master, "ledger")), 2)
+            for rel in list(paths)[2:]:
+                self.assertEqual((master / rel).read_bytes(), paths[rel])
+
     def test_move_reconciles_stale_db_destination_and_tags(self):
         with tempfile.TemporaryDirectory() as folder:
             cfg = make(Path(folder).resolve())
