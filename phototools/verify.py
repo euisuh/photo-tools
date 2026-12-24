@@ -2,14 +2,13 @@
 
 import argparse
 import hashlib
-from importlib.metadata import version
 import json
 from datetime import datetime
 from html import escape
 from pathlib import Path
 import os
 import random
-from . import config
+from . import __version__, config
 from .metadata import directory_fd
 from .regroup import rd
 from .sync import cached_sha, digest, inventory, protected
@@ -57,6 +56,43 @@ def merkle_check(sha, size, path, root):
     return node.hex() == root
 
 
+ATTESTATIONS = "attestations.log"
+GENESIS = "0" * 64
+
+
+def entry_hash(entry):
+    body = {k: v for k, v in entry.items() if k != "hash"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def attest(parent, record):
+    """Append a hash-chained line (prev, root, drive, uuid, date) to attestations.log in directory fd `parent`."""
+    prev = GENESIS
+    try:
+        fd = os.open(ATTESTATIONS, os.O_RDONLY, dir_fd=parent)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+        prev = json.loads(lines[-1])["hash"] if lines else GENESIS
+    except FileNotFoundError:
+        pass
+    entry = {"prev": prev, **{k: record[k] for k in ("root", "drive", "uuid", "date")}}
+    entry["hash"] = entry_hash(entry)
+    fd = os.open(ATTESTATIONS, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666, dir_fd=parent)
+    with os.fdopen(fd, "a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def chain_check(path):
+    """Return (entries, error): error is None when every line links to the previous hash and hashes correctly."""
+    prev, count = GENESIS, 0
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        entry = json.loads(line)
+        if entry.get("prev") != prev or entry.get("hash") != entry_hash(entry):
+            return count, f"line {number} breaks the chain"
+        prev, count = entry["hash"], count + 1
+    return count, None
+
+
 def verify(roots, sample=200, seed=None, proof=False, proofs=None):
     if len(roots) < 2 or sample < 0:
         raise ValueError("Need at least two roots and a nonnegative sample")
@@ -71,7 +107,7 @@ def verify(roots, sample=200, seed=None, proof=False, proofs=None):
             st = path.stat()
             cached = cached_sha(state.get(rel), st)
             current = cached is not None
-            if rel in selected or not current:
+            if rel in selected or not current or proof:  # --proof reads every file: a stat-keyed cache can't see bit rot
                 value = digest(path)
                 if rel in selected:
                     sampled[name][rel] = value
@@ -85,12 +121,15 @@ def verify(roots, sample=200, seed=None, proof=False, proofs=None):
     if proof:
         rows.append("<h2>Proof</h2><p>Merkle root over each drive's (sha256, size) set; content set, duplicates collapsed.</p><ul>")
         for name, found in hashes.items():
-            root_hash = merkle_root((sha, sizes[name][rel]) for rel, sha in found.items())
+            unique = {(sha, sizes[name][rel]) for rel, sha in found.items()}
+            root_hash = merkle_root(unique)
             print(f"proof {name}: {root_hash}")
             rows.append(f"<li>{escape(name)}: {root_hash}</li>")
             if proofs is not None:
                 proofs[name] = {"root": root_hash, "files": len(found), "bytes": sum(sizes[name].values()),
-                                "tool_version": version("photo-tools")}
+                                "unique_files": len(unique), "unique_bytes": sum(size for _, size in unique),
+                                "hashed": len(found),  # every file is re-read for --proof
+                                "tool_version": __version__}
         rows.append("</ul>")
     mismatch = sum(len(paths) for paths in changed.values())
     print(f"cached content mismatches: {mismatch}")
@@ -170,14 +209,17 @@ def run(args, parser):
         report, code = verify(roots, args.sample, args.seed, args.proof, proofs)
         if args.apply:
             out.parent.mkdir(parents=True, exist_ok=True)
-            for name, record in proofs.items():
-                stamp = f"{datetime.now():%Y-%m-%dT%H%M%S%f}"
-                (out.parent / f"proof_{name}_{stamp}.json").write_text(
-                    json.dumps({"drive": name, "date": stamp, **record}, indent=2) + "\n")
             with directory_fd(out.parent) as parent:
-                fd = os.open(out.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent)
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    stream.write(report)
+                def create(name, text):
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent)
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        stream.write(text)
+                create(out.name, report)  # report first: a refused report leaves no orphan proofs
+                for name, record in proofs.items():
+                    stamp = f"{datetime.now():%Y-%m-%dT%H%M%S%f}"
+                    entry = {"drive": name, "uuid": config.volume_id(roots[name])["uuid"], "date": stamp, **record}
+                    create(f"proof_{name}_{stamp}.json", json.dumps(entry, indent=2) + "\n")
+                    attest(parent, entry)
             print(f"report: {out}")
         else:
             print(f"would write report: {out}")
@@ -190,15 +232,25 @@ def prove_arguments(parser):
     parser.add_argument("--root", help="configured root name")
     parser.add_argument("--file", help="relative path of one file in that root")
     parser.add_argument("--check", type=Path, help="verify a JSON proof printed earlier; needs no drive")
+    parser.add_argument("--chain", type=Path, help="verify an attestations.log hash chain (written by verify --proof --apply); needs no drive")
+    parser.add_argument("--against", type=Path, help="with --check: the trusted proof_<drive>_<ts>.json (ideally signed) whose root the proof must match")
 
 
 def prove_run(args, parser):
     """Print (or --check) a Merkle inclusion proof for one file, so one root hash can vouch for it years later."""
     try:
+        if args.chain:
+            count, error = chain_check(args.chain)
+            print(f"chain ok: {count} entries" if error is None else f"chain FAILED: {error}")
+            return int(error is not None)
         if args.check:
+            if not args.against:
+                parser.error("--check needs --against proof_<drive>_<ts>.json: a proof alone only matches its own root")
             data = json.loads(args.check.read_text())
-            ok = merkle_check(data["sha256"], data["size"], [tuple(step) for step in data["path"]], data["root"])
-            print("proof ok" if ok else "proof FAILED")
+            trusted = json.loads(args.against.read_text())["root"]
+            ok = data["root"] == trusted and merkle_check(
+                data["sha256"], data["size"], [tuple(step) for step in data["path"]], trusted)
+            print("proof ok" if ok else "proof FAILED (root differs from --against, or path does not link)")
             return int(not ok)
         if not (args.root and args.file):
             parser.error("--root and --file are required unless --check is given")
@@ -206,13 +258,13 @@ def prove_run(args, parser):
         root = cfg["roots"][args.root]
         config.require_approved(cfg, args.root, config.volume_id(root))
         rel = config.nfc(args.file)
-        files, state = inventory(root), {r["rel"]: r for r in rd(root, "state")}
+        files = inventory(root)
         if rel not in files:
             raise ValueError(f"not in {args.root}: {rel}")
         pairs = {}
         for name, path in files.items():
             st = path.stat()
-            pairs[name] = (cached_sha(state.get(name), st) or digest(path), st.st_size)
+            pairs[name] = (digest(path), st.st_size)  # re-read bytes, never the stat-keyed cache
         sha, size = pairs[rel]
         print(json.dumps({"root": merkle_root(pairs.values()), "file": rel, "sha256": sha, "size": size,
                           "path": merkle_path(pairs.values(), sha, size)}, ensure_ascii=False))

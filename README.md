@@ -35,10 +35,10 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 
 ## Install
 
-Install the CLI on macOS with Python 3.11 or newer.
+Install the CLI with Python 3.11 or newer (macOS is the supported platform; see Status).
 
 ```sh
-pipx install 'git+https://github.com/euisuh/photo-tools.git'
+pipx install 'git+https://github.com/euisuh/photo-tools.git@v0.2.0'
 phototools --help
 ```
 
@@ -70,13 +70,13 @@ This builds two fake drives and a fake memory card in a temp directory, so no re
 
 ```sh
 D=$(cd "$(mktemp -d)" && pwd -P)   # real path: the tools refuse symlinked roots, and /var is one on macOS
-mkdir -p "$D"/vols/A/98_photo/_index "$D"/vols/B/98_photo/_index "$D"/card "$D"/home
+mkdir -p "$D"/vols/A/98_photo/_index "$D"/vols/B/98_photo/_index "$D"/card
 printf 'name=master\nuuid=11111111-1111-1111-1111-111111111111\n' > "$D"/vols/A/98_photo/_index/VOLUME_ID
 printf 'name=t7\nuuid=22222222-2222-2222-2222-222222222222\n'     > "$D"/vols/B/98_photo/_index/VOLUME_ID
 printf one > "$D"/card/a.jpg; printf two > "$D"/card/b.jpg
 
-# config: point the index database outside the drives
-sed "s#~/Documents/photo-tools/index#$D/home#" config.toml > "$D"/config.toml
+# config: relative paths resolve from this folder, so the index database lands in $D/index/, outside the drives
+cp config.toml "$D"/config.toml
 cat >> "$D"/config.toml <<'EOF'
 [approved_volumes]
 master = "11111111-1111-1111-1111-111111111111"
@@ -181,12 +181,12 @@ See the [fixture format and adapter contract](fixtures/preservation/README.md).
 ## Status and known issues
 
 The default settings come from my three-drive library. The test suite uses temporary archives.
-- Tested only on macOS. The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
+- Tested on macOS. Core sync, ingest and verify also run on Linux in the CI recovery job; orientation review (`sips`) and `/Volumes` discovery are macOS-only (set `PHOTO_TOOLS_VOLUMES_DIR` elsewhere). The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
 - The place table `places.csv`, the group folder suffix `그룹`, the `KakaoTalk` filename handling and the orientation review page are Korean-oriented. The thresholds in `config.toml` are tuned to my photo habits.
 - Use `python3 -m phototools orient-review` and `python3 -m phototools orient-apply` for orientation edits.
 - Set `[mtime_tolerance]` per volume if indexing a filesystem such as exFAT that needs a two-second tolerance.
 - Tests may emit unclosed SQLite connection warnings. The orientation export regression runs when Node.js is on PATH.
-- No lint or type checking is configured.
+- CI runs `ruff check` (default rules); there is no type checking.
 
 ## License
 

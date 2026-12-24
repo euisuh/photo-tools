@@ -1,7 +1,6 @@
 """Union sync acceptance tests (DESIGN.md section 7) on temporary volumes only."""
 
 import contextlib
-import csv
 import hashlib
 import io
 import json
@@ -825,8 +824,8 @@ class Union(unittest.TestCase):
         link = self.base / "link"
         link.symlink_to(self.r["master"] / "_index")
         before = sorted(self.base.rglob("*"))
-        for db in (self.base / "local" / ".." / "m" / "98_photo" / "_index" / "photos.db", link / "photos.db"):
-            self.cfg["paths"]["index_db"] = db
+        for index_db in (self.base / "local" / ".." / "m" / "98_photo" / "_index" / "photos.db", link / "photos.db"):
+            self.cfg["paths"]["index_db"] = index_db
             with self.assertRaises(ValueError):
                 self.run_union(["master", "t7"], apply=False)
         self.assertEqual(before, sorted(self.base.rglob("*")))
@@ -1263,7 +1262,6 @@ class Union(unittest.TestCase):
         self.baseline(["master", "t7"], {"x/p.jpg": A})
         self.put("master", "x/p.jpg", B, STAMP + 100)
         self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", ("x/p.jpg", sha(A), sha(B))), True)
-        real = union.copy_new
 
         def boom(src, dst, on_open=None):
             raise OSError("unplugged")

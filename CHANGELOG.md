@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-24)
+
+- Fix: a source checkout (`PYTHONPATH`, `scripts/*.sh`) no longer crashes without installed metadata; the version is `phototools.__version__`.
+- `prove --check` now requires `--against` a trusted `proof_*.json` and fails when the proof's root differs.
+- `verify --proof` re-reads every file instead of using the stat-keyed cache; proof JSON adds `uuid`, `unique_files`, `unique_bytes`, `hashed`.
+- `verify --proof --apply` writes the report first, proofs through `O_EXCL`, and appends a hash-chained `attestations.log`; `prove --chain` checks it.
+- `search`: a cache read error or one undecodable batch no longer drops the whole search.
+- Help text for every subcommand; styled union report; package metadata; `ruff check` in CI; no-install source smoke test in CI.
 
 - `phototools --version`.
 - `phototools verify --proof` prints a Merkle root of each drive's (sha256, size) set; equal roots mean equal content.

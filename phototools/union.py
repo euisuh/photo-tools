@@ -916,7 +916,8 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
 
 def report(path, vols, out, plan):
     def section(title, items):
-        return f"<h2>{html.escape(title)} ({len(items)})</h2><ul>" + "".join(
+        cls = ' class="bad"' if title.startswith("NOT PLACED") and items else ""
+        return f"<h2{cls}>{html.escape(title)} ({len(items)})</h2><ul>" + "".join(
             f"<li>{html.escape(str(i))}</li>" for i in items) + "</ul>"
     rows = "".join(f"<tr><td>{html.escape(v)}</td><td>{s['copy']}</td><td>{s['bytes'] / 1e9:.2f}</td>"
                    f"<td>{s['move']}</td><td>{s['retire']}</td><td>{s['replace']}</td><td>{s['restored']}</td></tr>" for v, s in out["summary"].items())
@@ -924,8 +925,11 @@ def report(path, vols, out, plan):
             for a in plan["actions"]]
     with atomic_output(path) as stream:
         stream.write('<!doctype html><meta charset="utf-8"><title>Union sync plan</title>'
+                        '<style>body{font:15px/1.5 system-ui,sans-serif;margin:2em;max-width:70em}'
+                        'table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 10px;text-align:left}'
+                        'tr:nth-child(even) td{background:#f4f4f4}.bad{color:#b00020}h2{margin-top:1.5em}</style>'
                         f'<h1>Union sync {html.escape(plan["created"])}: {", ".join(vols)}</h1>'
-                        '<table border=1 cellpadding=4><tr><th>volume<th>copies in<th>GB<th>moves<th>quarantined<th>replaced<th>restored</tr>'
+                        '<table><tr><th>volume<th>copies in<th>GB<th>moves<th>quarantined<th>replaced<th>restored</tr>'
                         f'{rows}</table>' + section("NOT PLACED (run fails until resolved)", out["unplaced"])
                         + section("Same path, different content (both kept)", sorted(out["path_conflicts"]))
                         + section("Move conflicts (left where they are)", out["move_conflicts"])

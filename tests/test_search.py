@@ -91,8 +91,6 @@ class SceneClassification(unittest.TestCase):
                 scene.open_photo(path, Image)
 
     def test_heic_timeout_is_skipped(self):
-        import subprocess
-        from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
             root = Path(directory).resolve()
@@ -246,6 +244,34 @@ class CacheSafety(unittest.TestCase):
             self.assertEqual(results, [(-1.0, "a.jpg")])
             self.assertIn("cache disabled", errors.getvalue())
             cache.close()
+
+    def test_cache_read_error_keeps_results(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as errors:
+            root = Path(directory).resolve() / "photos"
+            root.mkdir()
+            (root / "a.jpg").write_text("a")
+            cache = search.Cache(Path(directory) / "c.sqlite", "m", 2)
+            with patch.object(search.Cache, "get", side_effect=sqlite3.OperationalError("locked")):
+                results = list(search.scores(root, lambda images: [[1.0, 0.0]] * len(images), lambda p: p.name, 4,
+                                             cache, lambda vec: vec[0]))
+            self.assertEqual(results, [(-1.0, "a.jpg")])
+            self.assertIn("cache disabled", errors.getvalue())
+            cache.close()
+
+    def test_one_bad_image_does_not_fail_the_batch(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as errors:
+            root = Path(directory).resolve() / "photos"
+            root.mkdir()
+            for name in ("a.jpg", "b.jpg"):
+                (root / name).write_text(name)
+
+            def compare(images):
+                if "b.jpg" in images:
+                    raise RuntimeError("cmyk")
+                return [0.5] * len(images)
+            results = list(search.scores(root, compare, lambda p: p.name, 4))
+            self.assertEqual(results, [(-0.5, "a.jpg")])
+            self.assertIn("b.jpg", errors.getvalue())
 
     def test_cache_path_under_root_is_rejected_and_nothing_created(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -116,7 +116,26 @@ def scores(root, compare, load, batch, cache=None, rank=lambda value: value):
                     found.append((rel, rank(vec)))
             except DECODE_ERRORS as error:
                 print(f"skip {path}: {error}", file=sys.stderr)
-        vectors = compare([image for _, _, image in todo]) if todo else []
+            except sqlite3.Error as error:  # a failed cache read must not drop the results so far
+                print(f"search: embedding cache disabled: {error}", file=sys.stderr)
+                cache = None
+                try:
+                    todo.append((rel, None, load(path)))
+                except DECODE_ERRORS as error:
+                    print(f"skip {path}: {error}", file=sys.stderr)
+        vectors = []
+        if todo:
+            try:
+                vectors = compare([image for _, _, image in todo])
+            except RuntimeError:  # one odd image (CMYK, 16-bit, empty decode): retry singly, skip the bad ones
+                kept = []
+                for item in todo:
+                    try:
+                        vectors.extend(compare([item[2]]))
+                        kept.append(item)
+                    except RuntimeError as error:
+                        print(f"skip {item[0]}: {error}", file=sys.stderr)
+                todo = kept
         if cache:
             try:
                 cache.put_shas(root, hashed)
