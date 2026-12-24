@@ -143,8 +143,9 @@ files only. The query, photos, and scores stay on the machine.
 `python -m phototools.search --root ROOT --model CHECKPOINT "boats on a lake"`
 returns up to 20 results as JSON lines. `--limit` controls the result count and
 `--batch` controls how many photos are scored together. Scoring runs on Apple
-Metal when available and otherwise uses the CPU. Each query reads the photos
-again. Supported formats are the repo's photo extensions, with macOS `sips`
+Metal when available and otherwise uses the CPU. Embeddings are cached by
+sha256 and model name in `ROOT/_index/embeddings.sqlite`; later queries embed
+only photos not yet cached (they are still hashed to find them). Supported formats are the repo's photo extensions, with macOS `sips`
 used for HEIC and HEIF. Photos that fail decoding are reported on stderr and
 skipped. Similarity scores rank photos for the given query.
 

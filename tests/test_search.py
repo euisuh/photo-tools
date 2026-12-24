@@ -100,3 +100,34 @@ class SceneClassification(unittest.TestCase):
             with patch("phototools.scene.subprocess.run", side_effect=subprocess.TimeoutExpired("sips", 15)) as run:
                 self.assertEqual(list(search.scores(root, self.fail, lambda path: scene.open_photo(path, image), 1)), [])
                 self.assertEqual(run.call_args.kwargs["timeout"], 15)
+
+
+class EmbeddingCache(unittest.TestCase):
+    def test_second_run_loads_nothing_and_new_photo_loads_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "a.jpg").write_text("a")
+            (root / "b.jpg").write_text("b")
+            loads = []
+
+            def load(path):
+                loads.append(path.name)
+                return path.read_text()
+
+            def compare(images):
+                return [[1.0, 0.0] if image == "a" else [0.0, 1.0] for image in images]
+
+            def run(cache):
+                return sorted(search.scores(root, compare, load, 4, cache, lambda vec: vec[0]))
+
+            cache = search.Cache(root / "_index" / "embeddings.sqlite", "m")
+            first = run(cache)
+            self.assertEqual(sorted(loads), ["a.jpg", "b.jpg"])
+            loads.clear()
+            self.assertEqual(run(cache), first)
+            self.assertEqual(loads, [])
+            self.assertEqual(first[0], (-1.0, "a.jpg"))
+            (root / "c.jpg").write_text("c")
+            run(cache)
+            self.assertEqual(loads, ["c.jpg"])
+            cache.close()

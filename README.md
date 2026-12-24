@@ -124,8 +124,9 @@ python3 -m phototools.search --root /path/to/photos --model /path/to/clip-checkp
 ```
 
 Search loads the model from disk and prints ranked JSON lines with relative
-paths and cosine similarity scores. It scans photos for each query and does
-not write a photo index. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
+paths and cosine similarity scores. Image embeddings are cached by sha256 in
+`ROOT/_index/embeddings.sqlite`, so the first query embeds the library and later
+queries only embed new photos. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
 for model and format details.
 
 ## Verification and recovery

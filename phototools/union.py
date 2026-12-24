@@ -1053,6 +1053,11 @@ def run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, h
           f"duplicates {len(out['duplicates'])}; report: {page}")
     for line in out["notes"][:20]:
         print(f"note: {line}")
+    for v in vols:
+        qdir = roots[v] / IDX / "quarantine"
+        if qdir.is_dir():
+            size = sum(f.stat().st_size for f in qdir.rglob("*") if f.is_file() and not f.is_symlink())
+            print(f"quarantine {v}: {size / 1e9:.2f} GB in {qdir} (never auto-deleted; remove by hand once a keeper is verified)")
     if apply:
         save_plans(roots, idents, plan)
         apply_plan(roots, idents, views, plan, out, ledger)

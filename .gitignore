@@ -23,3 +23,6 @@ __pycache__/
 *.mp4
 *.h265
 *.sparsebundle/
+build/
+dist/
+*.egg-info/

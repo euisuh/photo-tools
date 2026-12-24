@@ -61,7 +61,7 @@ def verify(roots, sample=200, seed=None):
                             if (base_of(rel, other[rel]), other[rel]) not in base_placements]
         for rel in sorted(base.keys() & files.keys()):
             first, second = base[rel].stat(), files[rel].stat()
-            if (first.st_size, first.st_mtime // 2) != (second.st_size, second.st_mtime // 2):
+            if first.st_size != second.st_size or not config.same_mtime(first.st_mtime, second.st_mtime):
                 details["differs"].append(rel)
             if first.st_size != second.st_size:
                 details["size-mismatch"].append(rel)

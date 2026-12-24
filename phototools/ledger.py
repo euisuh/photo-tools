@@ -60,7 +60,7 @@ def _delete(master, plan, apply):
             if fold(k) in paths or pf.samefile(kf):
                 raise ValueError("keeper is the path itself or is also being deleted")
             sha = digest(pf)
-            if digest(kf) != sha or r.get("sha256", sha) not in ("", sha):
+            if digest(kf) != sha or r.get("sha256", sha).lower() not in ("", sha):
                 raise ValueError("keeper or planned sha256 differs from the file")
             if (fold(k), sha) in dead:
                 raise ValueError("keeper is itself pending deletion")
