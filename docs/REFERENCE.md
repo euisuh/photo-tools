@@ -140,12 +140,16 @@ snapshot such as `openai/clip-vit-base-patch32` on disk before running search.
 Pass the snapshot directory to `--model`. Model and processor loads use local
 files only. The query, photos, and scores stay on the machine.
 
-`python -m phototools.search --root ROOT --model CHECKPOINT "boats on a lake"`
+`phototools search --root ROOT --model CHECKPOINT "boats on a lake"`
 returns up to 20 results as JSON lines. `--limit` controls the result count and
 `--batch` controls how many photos are scored together. Scoring runs on Apple
 Metal when available and otherwise uses the CPU. Embeddings are cached by
-sha256 and model name in `ROOT/_index/embeddings.sqlite`; later queries embed
-only photos not yet cached (they are still hashed to find them). Supported formats are the repo's photo extensions, with macOS `sips`
+sha256 and a checkpoint fingerprint (config.json plus weight file names and
+sizes) in `~/.cache/photo-tools/embeddings.sqlite`, or the file given by
+`--cache`. Nothing is written under `--root`; if the cache cannot be opened,
+search warns and runs uncached. Cached rows of a different vector length are
+ignored. A photo is hashed only when its size, mtime, inode and ctime do not
+match its row in `ROOT/_index/state.csv`; later queries embed only uncached photos. Supported formats are the repo's photo extensions, with macOS `sips`
 used for HEIC and HEIF. Photos that fail decoding are reported on stderr and
 skipped. Similarity scores rank photos for the given query.
 
@@ -156,7 +160,7 @@ All dry-run by default; `--apply` writes. Never delete or overwrite, no `rsync -
 - `scripts/ingest.sh SRC --root master [--apply]` copies new media into `ROOT/YYYY/YYYY-Qn Dump/` under the original name, skipping hashes with a verified archive copy. A single ExifTool batch reads original capture time or creation time, with QuickTime UTC converted to the host timezone. Missing capture dates use local file mtime. The folder and `taken_local` use the same wall time.
 - `phototools sync --to BACKUP [--apply]` is the legacy copy-missing workflow. It refuses volumes with union state or backup-origin ledger entries. Use `phototools sync --union --volumes master,BACKUP` for those volumes. For t7 the sparsebundle is skipped.
 - `scripts/sync.sh --union [--rehash] [--apply]` synchronizes approved drives. Before writing new plans, union checks each destination for space for copies, replacements, temporary move or quarantine copies, and a 64 MiB margin. It journals file creation incrementally. `--rehash` bypasses the hash cache for filesystems with coarse timestamps.
-- `scripts/verify_monthly.sh` compares selected drives with approved names and UUIDs and hash-samples files. It exits nonzero on a missing baseline file, size mismatch, or sampled hash mismatch. Timestamp differences are informational. Each applied run writes a timestamped HTML report under `reports/` beside the config by default.
+- `scripts/verify_monthly.sh` compares selected drives with approved names and UUIDs and hash-samples files. It exits nonzero on a missing baseline file, size mismatch, or sampled hash mismatch. Timestamp differences are informational. `phototools verify --proof` also prints a Merkle root per drive over its (sha256, size) set. Each applied run writes a timestamped HTML report under `reports/` beside the config by default.
 - `scripts/enrich_yearly.sh` re-runs dump, index, tag, report. `scheduling/*.plist.example` are launchd examples, not installed.
 - `python3 -m phototools.scene --db index/photos.db --root ROOT --model /path/to/clip-checkpoint` writes `scene:*` tags for indexed photos on that root using local model files. It checkpoints successful classifications in SQLite against the resolved root, file identity and SHA-256. Failed decodes are retried on later runs.
 - Paths: the master library is `<master>/98_photo`; `_index/` on each drive holds `VOLUME_ID`, a `photos.db` snapshot and `tags.csv`.

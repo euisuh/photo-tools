@@ -3,13 +3,14 @@ import sqlite3
 import subprocess
 from heapq import nsmallest
 import io
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from phototools import db, scene, search
+from phototools import db, regroup, scene, search, union
 
 
 class SemanticSearch(unittest.TestCase):
@@ -120,7 +121,7 @@ class EmbeddingCache(unittest.TestCase):
             def run(cache):
                 return sorted(search.scores(root, compare, load, 4, cache, lambda vec: vec[0]))
 
-            cache = search.Cache(root / "_index" / "embeddings.sqlite", "m")
+            cache = search.Cache(root.parent / (root.name + ".sqlite"), "m", 2)
             first = run(cache)
             self.assertEqual(sorted(loads), ["a.jpg", "b.jpg"])
             loads.clear()
@@ -131,3 +132,52 @@ class EmbeddingCache(unittest.TestCase):
             run(cache)
             self.assertEqual(loads, ["c.jpg"])
             cache.close()
+
+
+class CacheSafety(unittest.TestCase):
+    def test_state_row_hash_skips_reading_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "a.jpg"
+            path.write_text("a")
+            st = path.stat()
+            (root / "_index").mkdir()
+            regroup.wr(root, "state", [union.state_row("a.jpg", "f" * 64, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)])
+            cache = search.Cache(root.parent / (root.name + ".sqlite"), "m", 2)
+            with patch.object(search, "digest", side_effect=AssertionError("read the file")):
+                self.assertEqual(list(search.scores(root, lambda images: [[1.0, 0.0]] * len(images),
+                                                    lambda p: p.name, 4, cache, lambda v: v[0])), [(-1.0, "a.jpg")])
+            self.assertIsNotNone(cache.get("f" * 64))
+            cache.close()
+
+    def test_vector_length_mismatch_is_reembedded_or_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "c.sqlite"
+            old = search.Cache(path, "m", 2)
+            old.put_many([("s", [1.0, 0.0])])
+            old.close()
+            new = search.Cache(path, "m", 3)
+            self.assertIsNone(new.get("s"))
+            new.close()
+        with self.assertRaises(ValueError):
+            search.dot([1.0, 0.0], [1.0, 0.0, 0.0])
+
+    def test_fingerprint_tracks_checkpoint_content_not_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "x" / "clip", Path(directory) / "y" / "clip"
+            for folder, config in ((a, "{}"), (b, '{"d":1}')):
+                folder.mkdir(parents=True)
+                (folder / "config.json").write_text(config)
+            self.assertNotEqual(search.fingerprint(a), search.fingerprint(b))
+
+    def test_unwritable_cache_location_runs_uncached(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as errors:
+            locked = Path(directory) / "ro"
+            locked.mkdir(mode=0o555)
+            try:
+                if os.access(locked, os.W_OK):
+                    self.skipTest("directory is writable (running as root)")
+                self.assertIsNone(search.open_cache(locked / "sub" / "c.sqlite", "m", 2))
+            finally:
+                locked.chmod(0o755)
+            self.assertIn("cache disabled", errors.getvalue())

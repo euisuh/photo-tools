@@ -234,6 +234,26 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("differs 1", output)
 
+    def test_verify_three_second_mtime_difference_is_informational(self):
+        self.file(self.roots["master"], "a.jpg")
+        path = self.file(self.roots["euisuh"], "a.jpg")
+        os.utime(path, (self.stamp + 3, self.stamp + 3))
+        code, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0"])
+        self.assertEqual(code, 0)
+        self.assertIn("differs 1", output)
+
+    def test_verify_proof_roots_match_only_for_equal_content(self):
+        self.file(self.roots["master"], "a.jpg", b"a")
+        self.file(self.roots["euisuh"], "moved.jpg", b"a")
+        _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof"])
+        roots = [line.split()[-1] for line in output.splitlines() if line.startswith("proof ")]
+        self.assertEqual(len(roots), 2)
+        self.assertEqual(roots[0], roots[1])
+        self.file(self.roots["euisuh"], "moved.jpg", b"b")
+        _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof"])
+        roots = [line.split()[-1] for line in output.splitlines() if line.startswith("proof ")]
+        self.assertNotEqual(roots[0], roots[1])
+
     def test_verify_seed_and_two_second_buckets(self):
         for i in range(5):
             self.file(self.roots['master'], f'{i}.jpg')

@@ -1,6 +1,7 @@
 """Command line interface for photo archives."""
 
 import argparse
+from importlib.metadata import version
 from html import escape
 import json
 from pathlib import Path, PurePosixPath
@@ -36,6 +37,7 @@ def report(connection, out, roots=()):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Manage and verify photo archives")
     parser.add_argument("--config", default="config.toml")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('photo-tools')}")
     commands = parser.add_subparsers(dest="command", required=True)
     for module in (sync, ingest, regroup, verify, search):
         name = module.__name__.rsplit(".", 1)[-1]

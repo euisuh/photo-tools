@@ -30,6 +30,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -37,7 +38,7 @@ from . import config, db
 from .config import guarded
 from .metadata import atomic_output, copy_metadata, directory_fd, metadata_open, writer_lock
 from .regroup import IDX, FILES, LEGACY_CELLS, now, rd, record_moves, wr
-from .sync import check_root, copy_new, digest, inventory, target_path
+from .sync import cached_sha, check_root, copy_new, digest, inventory, target_path
 
 RANK = {"done": 3, "absent": 2, "conflict": 1}
 COPY_NAME = re.compile(r"^(.+)__from-([^/]+?)-([0-9a-f]{8})(?:-\d+)?$")
@@ -157,6 +158,25 @@ def state_row(rel, sha, size, mtime_ns, ino, ctime_ns=None):
     return {"rel": rel, "size": size, "mtime": mtime_ns // 10**9, "sha256": sha, "mtime_ns": mtime_ns, "ino": ino, "ctime_ns": ctime_ns}
 
 
+def quarantine_size(qdir):
+    """Bytes under qdir, or None if the tree can't be read (files may vanish mid-walk)."""
+    def failed(error):
+        raise error
+    try:
+        total = 0
+        for directory, _, names in os.walk(qdir, onerror=failed):
+            for name in names:
+                try:
+                    st = os.lstat(os.path.join(directory, name))
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+        return total
+    except OSError:
+        return None
+
+
 def scan(name, root, cache_path, skip, tick, rehash=False):
     """Inventory with sha256. A cached sha (state.csv, then the on-drive resumable cache) is reused
     only on an exact (size, mtime_ns, inode, ctime_ns) match."""
@@ -185,14 +205,9 @@ def scan(name, root, cache_path, skip, tick, rehash=False):
         tick()
         key, sha = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns], None
         for rows in () if rehash else (prev, cache):
-            r = rows.get(rel)
-            try:
-                if r and len(r["sha256"]) == 64 and r.get("mtime_ns") and r.get("ino") and r.get("ctime_ns") \
-                        and [int(r["size"]), int(r["mtime_ns"]), int(r["ino"]), int(r["ctime_ns"])] == key:
-                    sha = r["sha256"]
-                    break
-            except (TypeError, ValueError):  # truncated cache line after a crash
-                pass
+            sha = cached_sha(rows.get(rel), st)
+            if sha:
+                break
         stats[rel] = [*key[:3], sha, key[3]]
         if not sha:
             todo.append(rel)
@@ -1053,11 +1068,6 @@ def run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, h
           f"duplicates {len(out['duplicates'])}; report: {page}")
     for line in out["notes"][:20]:
         print(f"note: {line}")
-    for v in vols:
-        qdir = roots[v] / IDX / "quarantine"
-        if qdir.is_dir():
-            size = sum(f.stat().st_size for f in qdir.rglob("*") if f.is_file() and not f.is_symlink())
-            print(f"quarantine {v}: {size / 1e9:.2f} GB in {qdir} (never auto-deleted; remove by hand once a keeper is verified)")
     if apply:
         save_plans(roots, idents, plan)
         apply_plan(roots, idents, views, plan, out, ledger)
@@ -1074,5 +1084,11 @@ def run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, h
             copy_metadata(page, udir(roots["master"]) / "reports" / page.name)
     for line in out["unplaced"]:
         print(f"unplaced: {line}")
+    for v in vols:
+        qdir = roots[v] / IDX / "quarantine"
+        if qdir.is_dir():
+            size = quarantine_size(qdir)
+            shown = "size unknown" if size is None else f"{size / 1e9:.2f} GB"
+            print(f"quarantine {v}: {shown} in {qdir} (never auto-deleted; remove by hand once a keeper is verified)")
     out["plan"], out["ledger"], out["found"] = plan, ledger, found
     return out

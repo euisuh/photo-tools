@@ -34,7 +34,7 @@ phototools --help
 
 Copy [config.toml](config.toml) and [places.csv](places.csv) into a local settings
 folder. Run `phototools --config /path/to/config.toml sync --union` to preview
-sync. Relative paths in the config start at its directory. The `python3 -m phototools`
+sync. Check the installed version with `phototools --version`. Relative paths in the config start at its directory. The `python3 -m phototools`
 entry point and standalone modules still work from a checkout. Install `exiftool`
 for EXIF reading and orientation edits. To enable offline CLIP search, install
 the `search` extra with
@@ -75,13 +75,13 @@ EOF
 export PHOTO_TOOLS_VOLUMES_DIR="$D"/vols
 
 # 1. dry run: lists what would be copied, writes nothing
-python3 -m phototools.ingest --config "$D"/config.toml --root master --no-exif "$D"/card
+phototools --config "$D"/config.toml ingest --root master --no-exif "$D"/card
 # 2. copy for real into the master
-python3 -m phototools.ingest --config "$D"/config.toml --root master --no-exif --apply "$D"/card
+phototools --config "$D"/config.toml ingest --root master --no-exif --apply "$D"/card
 # 3. union sync dry run: reports that drive t7 is missing both files
-python3 -m phototools.sync --config "$D"/config.toml --union
+phototools --config "$D"/config.toml sync --union
 # 4. add --apply to copy them
-python3 -m phototools.sync --config "$D"/config.toml --union --apply
+phototools --config "$D"/config.toml sync --union --apply
 ```
 
 `--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
@@ -120,13 +120,15 @@ the optional `torch`, `Pillow` and `transformers` packages and supply a local
 CLIP checkpoint directory containing weights, config, and tokenizer files.
 
 ```sh
-python3 -m phototools.search --root /path/to/photos --model /path/to/clip-checkpoint --limit 10 "a snowy mountain at sunset"
+phototools search --root /path/to/photos --model /path/to/clip-checkpoint --limit 10 "a snowy mountain at sunset"
 ```
 
 Search loads the model from disk and prints ranked JSON lines with relative
-paths and cosine similarity scores. Image embeddings are cached by sha256 in
-`ROOT/_index/embeddings.sqlite`, so the first query embeds the library and later
-queries only embed new photos. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
+paths and cosine similarity scores. Image embeddings are cached by sha256 and
+checkpoint fingerprint in a local file (`~/.cache/photo-tools/embeddings.sqlite`,
+override with `--cache`), never on the photo drive. Files whose size, mtime and
+inode match the drive's `_index/state.csv` are not re-read, so the first query
+embeds the library and later queries only embed new photos. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
 for model and format details.
 
 ## Verification and recovery
