@@ -45,6 +45,9 @@ def main(argv=None):
         command = commands.add_parser(name, help=description, description=description)
         module.arguments(command)
         command.set_defaults(run=module.run, command_parser=command)
+    prove = commands.add_parser("prove", help="Merkle inclusion proof for one file (or --check a saved proof)")
+    verify.prove_arguments(prove)
+    prove.set_defaults(run=verify.prove_run, command_parser=prove)
     for name in ("index", "dump", "tag", "group", "hash", "report"):
         command = commands.add_parser(name)
         command.add_argument("--root", default="master", help="Configured root name")
@@ -155,6 +158,6 @@ def main(argv=None):
                 print(report(connection, args.out or cfg["paths"]["index_db"].parent / "review.html", roots))
         finally:
             connection.close()
-    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
         parser.exit(1, f"phototools: {error}\n")
     return 0

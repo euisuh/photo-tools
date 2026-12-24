@@ -14,6 +14,16 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 - **Tagging and inventory** index EXIF into a SQLite database and propose tags (country, place, kind of file, device) from GPS, folder names and neighbouring photos.
 - **Quarantine instead of delete.** Removing duplicates, replacing a file after an edit, and fixing EXIF orientation all move the old file into `_index/quarantine/` and record the change in a ledger that other drives replay.
 
+## Why not rsync, rclone, Borg or restic
+
+| | identity = hash | renames replayed, not re-copied | offline drives catch up | never deletes | crash recovery benchmarked in CI |
+|---|---|---|---|---|---|
+| rsync | no (path, size, mtime) | no | no (one pair at a time) | only without `--delete` | no |
+| rclone sync | optional checksums | no | no | no (`sync` deletes) | no |
+| Borg / restic | yes (chunks) | n/a (snapshots) | no (one repo) | prune removes | no |
+| Photo apps | varies | no | no | varies | no |
+| photo-tools | yes (SHA-256) | yes | yes (per-drive ledger) | yes (quarantine) | yes |
+
 ## The technique
 
 1. Treat a path as a placement, not an identity. The identity of a file is its SHA-256.
@@ -117,7 +127,8 @@ None of this replaces a backup that these tools do not touch.
 
 Search a folder with a text query such as “a snowy mountain at sunset.” Install
 the optional `torch`, `Pillow` and `transformers` packages and supply a local
-CLIP checkpoint directory containing weights, config, and tokenizer files.
+CLIP checkpoint directory containing weights, config, and tokenizer files
+(`hf download openai/clip-vit-base-patch32 --local-dir ~/models/clip-b32`, about 600 MB).
 
 ```sh
 phototools search --root /path/to/photos --model /path/to/clip-checkpoint --limit 10 "a snowy mountain at sunset"
@@ -126,7 +137,7 @@ phototools search --root /path/to/photos --model /path/to/clip-checkpoint --limi
 Search loads the model from disk and prints ranked JSON lines with relative
 paths and cosine similarity scores. Image embeddings are cached by sha256 and
 checkpoint fingerprint in a local file (`~/.cache/photo-tools/embeddings.sqlite`,
-override with `--cache`), never on the photo drive. Files whose size, mtime and
+override with `--cache`; a path under the photo root is rejected), never on the photo drive. Files whose size, mtime and
 inode match the drive's `_index/state.csv` are not re-read, so the first query
 embeds the library and later queries only embed new photos. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
 for model and format details.

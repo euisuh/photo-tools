@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import unicodedata
 
-from phototools import config, db, ingest, sync, verify
+from phototools import cli, config, db, ingest, sync, verify
 
 HERE = Path(__file__).resolve().parents[1]
 
@@ -253,6 +253,46 @@ class Phase2Tests(unittest.TestCase):
         _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof"])
         roots = [line.split()[-1] for line in output.splitlines() if line.startswith("proof ")]
         self.assertNotEqual(roots[0], roots[1])
+
+    def test_verify_swapped_contents_fail(self):
+        for root, pair in ((self.roots["master"], (b"aa", b"bb")), (self.roots["euisuh"], (b"bb", b"aa"))):
+            self.file(root, "a.jpg", pair[0])
+            self.file(root, "b.jpg", pair[1])
+        code, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "50"])
+        self.assertIn("hash-mismatch 2", output)
+        self.assertEqual(code, 1)
+
+    def test_verify_proof_is_written_to_report_and_json(self):
+        self.file(self.roots["master"], "a.jpg", b"a")
+        self.file(self.roots["euisuh"], "a.jpg", b"a")
+        report = self.base / "reports" / "v.html"
+        _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof",
+                                                "--out", str(report), "--apply"])
+        root = next(line.split()[-1] for line in output.splitlines() if line.startswith("proof master"))
+        self.assertIn(f"master: {root}", report.read_text())
+        proof = json.loads(next(report.parent.glob("proof_master_*.json")).read_text())
+        self.assertEqual((proof["root"], proof["files"], proof["bytes"]), (root, 1, 1))
+        self.assertIn("tool_version", proof)
+
+    def test_prove_inclusion_path_checks_without_drive(self):
+        for i in range(5):
+            self.file(self.roots["master"], f"{i}.jpg", f"photo{i}".encode())
+        argv = ["--config", str(self.cfg), "prove", "--root", "master", "--file", "3.jpg"]
+        _, output = self.run_main(cli.main, argv)
+        data = json.loads(output)
+        proof = self.base / "p.json"
+        proof.write_text(output)
+        code, output = self.run_main(cli.main, ["prove", "--check", str(proof)])
+        self.assertEqual((code, output.strip()), (0, "proof ok"))
+        data["sha256"] = "0" * 64
+        proof.write_text(json.dumps(data))
+        self.assertEqual(self.run_main(cli.main, ["prove", "--check", str(proof)])[0], 1)
+        pairs = [(f"{i:064x}", i + 1) for i in range(7)]
+        root = verify.merkle_root(pairs)
+        for sha, size in pairs:
+            self.assertTrue(verify.merkle_check(sha, size, verify.merkle_path(pairs, sha, size), root))
+        with self.assertRaises(ValueError):
+            verify.merkle_path(pairs, "f" * 64, 1)
 
     def test_verify_seed_and_two_second_buckets(self):
         for i in range(5):

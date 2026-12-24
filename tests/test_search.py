@@ -181,3 +181,81 @@ class CacheSafety(unittest.TestCase):
             finally:
                 locked.chmod(0o755)
             self.assertIn("cache disabled", errors.getvalue())
+
+    def test_fingerprint_differs_for_same_size_different_weights_and_preprocessor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / "a", Path(directory) / "b"
+            for folder, weights in ((a, b"x" * 100), (b, b"x" * 50 + b"y" + b"x" * 49)):
+                folder.mkdir()
+                (folder / "config.json").write_text("{}")
+                (folder / "model.safetensors").write_bytes(weights)
+            self.assertEqual(search.fingerprint(a), search.fingerprint(a))
+            self.assertNotEqual(search.fingerprint(a), search.fingerprint(b))
+            before = search.fingerprint(a)
+            (a / "preprocessor_config.json").write_text('{"crop_size": 1}')
+            self.assertNotEqual(search.fingerprint(a), before)
+
+    def test_big_weight_edges_change_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "config.json").write_text("{}")
+            weights = folder / "m.safetensors"
+            weights.write_bytes(b"a" * (3 << 20))
+            before = search.fingerprint(folder)
+            with weights.open("r+b") as stream:
+                stream.seek((3 << 20) - 5)
+                stream.write(b"b")
+            os.utime(weights, ns=(1, 1))
+            self.assertNotEqual(search.fingerprint(folder), before)
+
+    def test_no_state_csv_hashes_each_photo_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "photos"
+            root.mkdir()
+            (root / "a.jpg").write_text("a")
+            cache = search.Cache(Path(directory) / "c.sqlite", "m", 2)
+            real, calls = search.digest, []
+
+            def counted(path, *args):
+                calls.append(path.name)
+                return real(path, *args)
+
+            def run():
+                return list(search.scores(root, lambda images: [[1.0, 0.0]] * len(images), lambda p: p.name, 4,
+                                          cache, lambda vec: vec[0]))
+
+            with patch.object(search, "digest", counted):
+                run()
+                self.assertEqual(calls, ["a.jpg"])
+                run()
+                self.assertEqual(calls, ["a.jpg"])
+                (root / "a.jpg").write_text("changed!")
+                run()
+                self.assertEqual(calls, ["a.jpg", "a.jpg"])
+            cache.close()
+
+    def test_cache_write_error_keeps_results(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()) as errors:
+            root = Path(directory).resolve() / "photos"
+            root.mkdir()
+            (root / "a.jpg").write_text("a")
+            cache = search.Cache(Path(directory) / "c.sqlite", "m", 2)
+            with patch.object(search.Cache, "put_many", side_effect=sqlite3.OperationalError("disk full")):
+                results = list(search.scores(root, lambda images: [[1.0, 0.0]] * len(images), lambda p: p.name, 4,
+                                             cache, lambda vec: vec[0]))
+            self.assertEqual(results, [(-1.0, "a.jpg")])
+            self.assertIn("cache disabled", errors.getvalue())
+            cache.close()
+
+    def test_cache_path_under_root_is_rejected_and_nothing_created(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "photos"
+            root.mkdir()
+            model = Path(directory) / "model"
+            model.mkdir()
+            for cache in (root / "sub" / "x.sqlite", root / "_index" / "x.sqlite"):
+                with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as status:
+                    search.main(["q", "--root", str(root), "--model", str(model), "--cache", str(cache)])
+                self.assertEqual(status.exception.code, 1)
+                self.assertIn("search:", errors.getvalue())
+                self.assertEqual(list(root.iterdir()), [])
