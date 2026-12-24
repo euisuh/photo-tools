@@ -25,6 +25,10 @@ jobs:
         run: |
           brew install exiftool
           exiftool -ver
+      - name: Source checkout runs without install
+        run: sh scripts/verify_monthly.sh --help
+      - name: Lint
+        run: python -m pip install ruff && ruff check .
       - name: Build wheel
         run: python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
       - name: Smoke-test installed wheel

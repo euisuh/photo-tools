@@ -101,7 +101,10 @@ def read_batch(paths, options):
         args = Path(directory) / "files.args"
         args.write_text("\n".join(str(p) for p in paths) + "\n", encoding="utf-8")
         command = ["exiftool", "-json", "-charset", "filename=UTF8", *options, "-@", str(args)]
-        result = subprocess.run(command, check=False, capture_output=True, text=True, encoding="utf-8")
+        try:
+            result = subprocess.run(command, check=False, capture_output=True, text=True, encoding="utf-8")
+        except FileNotFoundError:
+            raise RuntimeError("exiftool not found: install it (brew install exiftool)") from None
     if getattr(result, "returncode", 0) not in (0, 1) or not result.stdout.strip():
         raise RuntimeError(f"exiftool failed: {result.returncode} {result.stderr[:300]}")
     return json.loads(result.stdout)

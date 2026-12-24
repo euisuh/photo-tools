@@ -1,7 +1,6 @@
 """Union sync acceptance tests (DESIGN.md section 7) on temporary volumes only."""
 
 import contextlib
-import csv
 import hashlib
 import io
 import json
@@ -825,8 +824,8 @@ class Union(unittest.TestCase):
         link = self.base / "link"
         link.symlink_to(self.r["master"] / "_index")
         before = sorted(self.base.rglob("*"))
-        for db in (self.base / "local" / ".." / "m" / "98_photo" / "_index" / "photos.db", link / "photos.db"):
-            self.cfg["paths"]["index_db"] = db
+        for index_db in (self.base / "local" / ".." / "m" / "98_photo" / "_index" / "photos.db", link / "photos.db"):
+            self.cfg["paths"]["index_db"] = index_db
             with self.assertRaises(ValueError):
                 self.run_union(["master", "t7"], apply=False)
         self.assertEqual(before, sorted(self.base.rglob("*")))
@@ -1263,7 +1262,6 @@ class Union(unittest.TestCase):
         self.baseline(["master", "t7"], {"x/p.jpg": A})
         self.put("master", "x/p.jpg", B, STAMP + 100)
         self.quiet(ledger.replace, self.csv_plan("path,old_sha256,new_sha256", ("x/p.jpg", sha(A), sha(B))), True)
-        real = union.copy_new
 
         def boom(src, dst, on_open=None):
             raise OSError("unplugged")
@@ -1434,6 +1432,27 @@ class Union(unittest.TestCase):
         self.assertEqual(text.count("SKIP"), 3)
         self.assertEqual(self.tree("master"), {"d/p1.jpg": sha(B), "d/p2.jpg": sha(A), "d/p3.jpg": sha(A)})
         self.assertEqual(self.ledger("master"), [])
+
+    def test_quarantine_size_line_and_unreadable_tree(self):
+        self.put("master", "d/p1.jpg", A)
+        self.put("t7", "d/p1.jpg", A)
+        q = self.r["t7"] / "_index/quarantine/x"
+        q.mkdir(parents=True)
+        (q / "f").write_bytes(b"12345")
+        self.assertEqual(union.quarantine_size(q.parent), 5)
+        self.assertIsNone(union.quarantine_size(q.parent / "missing"))
+        self.assertIn("quarantine t7: 0.00 GB in", self.run_union(["master", "t7"], apply=False)["stdout"])
+        with patch.object(union, "quarantine_size", return_value=None):
+            self.assertIn("quarantine t7: size unknown in", self.run_union(["master", "t7"])["stdout"])
+
+    def test_cli_ledger_delete_skips_planned_sha_mismatch(self):
+        self.put("master", "d/p1.jpg", A)
+        self.put("master", "d/p2.jpg", A)
+        plan = self.csv_plan("path,keeper,sha256", ("d/p2.jpg", "d/p1.jpg", sha(B)))
+        code, text = self.run_cli("ledger-delete", "--plan", str(plan), "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("SKIP    d/p2.jpg: keeper or planned sha256 differs", text)
+        self.assertEqual(self.tree("master"), {"d/p1.jpg": sha(A), "d/p2.jpg": sha(A)})
 
     def test_cli_ledger_replace_and_restore(self):
         self.put("master", "x/p.jpg", B)

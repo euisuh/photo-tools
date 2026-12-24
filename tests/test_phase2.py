@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import unicodedata
 
-from phototools import config, db, ingest, sync, verify
+from phototools import cli, config, db, ingest, sync, verify
 
 HERE = Path(__file__).resolve().parents[1]
 
@@ -233,6 +233,98 @@ class Phase2Tests(unittest.TestCase):
         code, output = self.run_main(verify.main, args)
         self.assertEqual(code, 0)
         self.assertIn("differs 1", output)
+
+    def test_verify_three_second_mtime_difference_is_informational(self):
+        self.file(self.roots["master"], "a.jpg")
+        path = self.file(self.roots["euisuh"], "a.jpg")
+        os.utime(path, (self.stamp + 3, self.stamp + 3))
+        code, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0"])
+        self.assertEqual(code, 0)
+        self.assertIn("differs 1", output)
+
+    def test_verify_proof_roots_match_only_for_equal_content(self):
+        self.file(self.roots["master"], "a.jpg", b"a")
+        self.file(self.roots["euisuh"], "moved.jpg", b"a")
+        _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof"])
+        roots = [line.split()[-1] for line in output.splitlines() if line.startswith("proof ")]
+        self.assertEqual(len(roots), 2)
+        self.assertEqual(roots[0], roots[1])
+        self.file(self.roots["euisuh"], "moved.jpg", b"b")
+        _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof"])
+        roots = [line.split()[-1] for line in output.splitlines() if line.startswith("proof ")]
+        self.assertNotEqual(roots[0], roots[1])
+
+    def test_verify_swapped_contents_fail(self):
+        for root, pair in ((self.roots["master"], (b"aa", b"bb")), (self.roots["euisuh"], (b"bb", b"aa"))):
+            self.file(root, "a.jpg", pair[0])
+            self.file(root, "b.jpg", pair[1])
+        code, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "50"])
+        self.assertIn("hash-mismatch 2", output)
+        self.assertEqual(code, 1)
+
+    def test_verify_proof_is_written_to_report_and_json(self):
+        self.file(self.roots["master"], "a.jpg", b"a")
+        self.file(self.roots["euisuh"], "a.jpg", b"a")
+        report = self.base / "reports" / "v.html"
+        _, output = self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof",
+                                                "--out", str(report), "--apply"])
+        root = next(line.split()[-1] for line in output.splitlines() if line.startswith("proof master"))
+        self.assertIn(f"master: {root}", report.read_text())
+        proof = json.loads(next(report.parent.glob("proof_master_*.json")).read_text())
+        self.assertEqual((proof["root"], proof["files"], proof["bytes"]), (root, 1, 1))
+        self.assertIn("tool_version", proof)
+        self.assertEqual((proof["unique_files"], proof["unique_bytes"], proof["hashed"]), (1, 1, 1))
+        log = report.parent / "attestations.log"
+        self.assertEqual(self.run_main(cli.main, ["prove", "--chain", str(log)])[1].strip(), "chain ok: 2 entries")
+        lines = log.read_text().splitlines()
+        log.write_text(lines[0].replace(root, "0" * 64) + "\n" + lines[1] + "\n")
+        self.assertEqual(self.run_main(cli.main, ["prove", "--chain", str(log)])[0], 1)
+
+    def test_verify_proof_leaves_no_orphans_and_counts_unique(self):
+        self.file(self.roots["master"], "a.jpg", b"aa")
+        self.file(self.roots["euisuh"], "a.jpg", b"aa")
+        self.file(self.roots["euisuh"], "dup.jpg", b"aa")
+        self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--out", str(self.base / "r0.html"), "--apply"])
+        report = self.base / "r1.html"
+        report.write_text("existing")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof", "--out", str(report), "--apply"])
+        self.assertEqual(list(self.base.glob("proof_*.json")), [])  # O_EXCL refused the report; no orphan proofs
+        report = self.base / "reports" / "r2.html"
+        self.run_main(verify.main, ["--roots", "master,euisuh", "--sample", "0", "--proof", "--out", str(report), "--apply"])
+        proofs = {json.loads(p.read_text())["drive"]: json.loads(p.read_text()) for p in report.parent.glob("proof_*.json")}
+        self.assertEqual((proofs["euisuh"]["files"], proofs["euisuh"]["unique_files"]), (2, 1))
+        self.assertEqual(proofs["master"]["root"], proofs["euisuh"]["root"])
+        self.assertIn("uuid", proofs["master"])
+
+    def test_prove_inclusion_path_checks_without_drive(self):
+        for i in range(5):
+            self.file(self.roots["master"], f"{i}.jpg", f"photo{i}".encode())
+        argv = ["--config", str(self.cfg), "prove", "--root", "master", "--file", "3.jpg"]
+        _, output = self.run_main(cli.main, argv)
+        data = json.loads(output)
+        proof, record = self.base / "p.json", self.base / "record.json"
+        proof.write_text(output)
+        record.write_text(json.dumps({"root": data["root"]}))
+        check = ["prove", "--check", str(proof), "--against", str(record)]
+        code, output = self.run_main(cli.main, check)
+        self.assertEqual((code, output.strip()), (0, "proof ok"))
+        forged = dict(data, sha256="0" * 64)
+        proof.write_text(json.dumps(forged))
+        self.assertEqual(self.run_main(cli.main, check)[0], 1)
+        # self-consistent forgery: new leaf, recomputed root; only the trusted record exposes it
+        pairs = [("0" * 64, 1)]
+        fake = {"root": verify.merkle_root(pairs), "sha256": "0" * 64, "size": 1, "path": verify.merkle_path(pairs, "0" * 64, 1)}
+        proof.write_text(json.dumps(fake))
+        self.assertEqual(self.run_main(cli.main, check)[0], 1)
+        with self.assertRaises(SystemExit):
+            self.run_main(cli.main, ["prove", "--check", str(proof)])
+        pairs = [(f"{i:064x}", i + 1) for i in range(7)]
+        root = verify.merkle_root(pairs)
+        for sha, size in pairs:
+            self.assertTrue(verify.merkle_check(sha, size, verify.merkle_path(pairs, sha, size), root))
+        with self.assertRaises(ValueError):
+            verify.merkle_path(pairs, "f" * 64, 1)
 
     def test_verify_seed_and_two_second_buckets(self):
         for i in range(5):

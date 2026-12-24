@@ -30,6 +30,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -37,7 +38,7 @@ from . import config, db
 from .config import guarded
 from .metadata import atomic_output, copy_metadata, directory_fd, metadata_open, writer_lock
 from .regroup import IDX, FILES, LEGACY_CELLS, now, rd, record_moves, wr
-from .sync import check_root, copy_new, digest, inventory, target_path
+from .sync import cached_sha, check_root, copy_new, digest, inventory, target_path
 
 RANK = {"done": 3, "absent": 2, "conflict": 1}
 COPY_NAME = re.compile(r"^(.+)__from-([^/]+?)-([0-9a-f]{8})(?:-\d+)?$")
@@ -157,6 +158,25 @@ def state_row(rel, sha, size, mtime_ns, ino, ctime_ns=None):
     return {"rel": rel, "size": size, "mtime": mtime_ns // 10**9, "sha256": sha, "mtime_ns": mtime_ns, "ino": ino, "ctime_ns": ctime_ns}
 
 
+def quarantine_size(qdir):
+    """Bytes under qdir, or None if the tree can't be read (files may vanish mid-walk)."""
+    def failed(error):
+        raise error
+    try:
+        total = 0
+        for directory, _, names in os.walk(qdir, onerror=failed):
+            for name in names:
+                try:
+                    st = os.lstat(os.path.join(directory, name))
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+        return total
+    except OSError:
+        return None
+
+
 def scan(name, root, cache_path, skip, tick, rehash=False):
     """Inventory with sha256. A cached sha (state.csv, then the on-drive resumable cache) is reused
     only on an exact (size, mtime_ns, inode, ctime_ns) match."""
@@ -185,14 +205,9 @@ def scan(name, root, cache_path, skip, tick, rehash=False):
         tick()
         key, sha = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns], None
         for rows in () if rehash else (prev, cache):
-            r = rows.get(rel)
-            try:
-                if r and len(r["sha256"]) == 64 and r.get("mtime_ns") and r.get("ino") and r.get("ctime_ns") \
-                        and [int(r["size"]), int(r["mtime_ns"]), int(r["ino"]), int(r["ctime_ns"])] == key:
-                    sha = r["sha256"]
-                    break
-            except (TypeError, ValueError):  # truncated cache line after a crash
-                pass
+            sha = cached_sha(rows.get(rel), st)
+            if sha:
+                break
         stats[rel] = [*key[:3], sha, key[3]]
         if not sha:
             todo.append(rel)
@@ -901,7 +916,8 @@ def commit(cfg, vols, roots, views, ledger, found, plan, ts):
 
 def report(path, vols, out, plan):
     def section(title, items):
-        return f"<h2>{html.escape(title)} ({len(items)})</h2><ul>" + "".join(
+        cls = ' class="bad"' if title.startswith("NOT PLACED") and items else ""
+        return f"<h2{cls}>{html.escape(title)} ({len(items)})</h2><ul>" + "".join(
             f"<li>{html.escape(str(i))}</li>" for i in items) + "</ul>"
     rows = "".join(f"<tr><td>{html.escape(v)}</td><td>{s['copy']}</td><td>{s['bytes'] / 1e9:.2f}</td>"
                    f"<td>{s['move']}</td><td>{s['retire']}</td><td>{s['replace']}</td><td>{s['restored']}</td></tr>" for v, s in out["summary"].items())
@@ -909,8 +925,11 @@ def report(path, vols, out, plan):
             for a in plan["actions"]]
     with atomic_output(path) as stream:
         stream.write('<!doctype html><meta charset="utf-8"><title>Union sync plan</title>'
+                        '<style>body{font:15px/1.5 system-ui,sans-serif;margin:2em;max-width:70em}'
+                        'table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 10px;text-align:left}'
+                        'tr:nth-child(even) td{background:#f4f4f4}.bad{color:#b00020}h2{margin-top:1.5em}</style>'
                         f'<h1>Union sync {html.escape(plan["created"])}: {", ".join(vols)}</h1>'
-                        '<table border=1 cellpadding=4><tr><th>volume<th>copies in<th>GB<th>moves<th>quarantined<th>replaced<th>restored</tr>'
+                        '<table><tr><th>volume<th>copies in<th>GB<th>moves<th>quarantined<th>replaced<th>restored</tr>'
                         f'{rows}</table>' + section("NOT PLACED (run fails until resolved)", out["unplaced"])
                         + section("Same path, different content (both kept)", sorted(out["path_conflicts"]))
                         + section("Move conflicts (left where they are)", out["move_conflicts"])
@@ -1069,5 +1088,11 @@ def run_union(cfg, names, apply, timeout, rehash, reports, out, roots, idents, h
             copy_metadata(page, udir(roots["master"]) / "reports" / page.name)
     for line in out["unplaced"]:
         print(f"unplaced: {line}")
+    for v in vols:
+        qdir = roots[v] / IDX / "quarantine"
+        if qdir.is_dir():
+            size = quarantine_size(qdir)
+            shown = "size unknown" if size is None else f"{size / 1e9:.2f} GB"
+            print(f"quarantine {v}: {shown} in {qdir} (never auto-deleted; remove by hand once a keeper is verified)")
     out["plan"], out["ledger"], out["found"] = plan, ledger, found
     return out

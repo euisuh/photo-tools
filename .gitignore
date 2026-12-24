@@ -19,7 +19,11 @@ __pycache__/
 *.jpeg
 *.heic
 *.png
+!docs/img/*.png
 *.mov
 *.mp4
 *.h265
 *.sparsebundle/
+build/
+dist/
+*.egg-info/

@@ -14,6 +14,16 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 - **Tagging and inventory** index EXIF into a SQLite database and propose tags (country, place, kind of file, device) from GPS, folder names and neighbouring photos.
 - **Quarantine instead of delete.** Removing duplicates, replacing a file after an edit, and fixing EXIF orientation all move the old file into `_index/quarantine/` and record the change in a ledger that other drives replay.
 
+## Why not rsync, rclone, Borg or restic
+
+| | identity = hash | renames replayed, not re-copied | offline drives catch up | never deletes | crash recovery benchmarked in CI |
+|---|---|---|---|---|---|
+| rsync | no (path, size, mtime) | no | no (one pair at a time) | only without `--delete` | no |
+| rclone sync | optional checksums | no | no | no (`sync` deletes) | no |
+| Borg / restic | yes (chunks) | n/a (snapshots) | no (one repo) | prune removes | no |
+| Photo apps | varies | no | no | varies | no |
+| photo-tools | yes (SHA-256) | yes | yes (per-drive ledger) | yes (quarantine) | yes |
+
 ## The technique
 
 1. Treat a path as a placement, not an identity. The identity of a file is its SHA-256.
@@ -25,16 +35,16 @@ It is built around my own library, so read the [Status](#status-and-known-issues
 
 ## Install
 
-Install the CLI on macOS with Python 3.11 or newer.
+Install the CLI with Python 3.11 or newer (macOS is the supported platform; see Status).
 
 ```sh
-pipx install 'git+https://github.com/euisuh/photo-tools.git'
+pipx install 'git+https://github.com/euisuh/photo-tools.git@v0.2.0'
 phototools --help
 ```
 
 Copy [config.toml](config.toml) and [places.csv](places.csv) into a local settings
 folder. Run `phototools --config /path/to/config.toml sync --union` to preview
-sync. Relative paths in the config start at its directory. The `python3 -m phototools`
+sync. Check the installed version with `phototools --version`. Relative paths in the config start at its directory. The `python3 -m phototools`
 entry point and standalone modules still work from a checkout. Install `exiftool`
 for EXIF reading and orientation edits. To enable offline CLIP search, install
 the `search` extra with
@@ -60,13 +70,13 @@ This builds two fake drives and a fake memory card in a temp directory, so no re
 
 ```sh
 D=$(cd "$(mktemp -d)" && pwd -P)   # real path: the tools refuse symlinked roots, and /var is one on macOS
-mkdir -p "$D"/vols/A/98_photo/_index "$D"/vols/B/98_photo/_index "$D"/card "$D"/home
+mkdir -p "$D"/vols/A/98_photo/_index "$D"/vols/B/98_photo/_index "$D"/card
 printf 'name=master\nuuid=11111111-1111-1111-1111-111111111111\n' > "$D"/vols/A/98_photo/_index/VOLUME_ID
 printf 'name=t7\nuuid=22222222-2222-2222-2222-222222222222\n'     > "$D"/vols/B/98_photo/_index/VOLUME_ID
 printf one > "$D"/card/a.jpg; printf two > "$D"/card/b.jpg
 
-# config: point the index database outside the drives
-sed "s#~/Documents/photo-tools/index#$D/home#" config.toml > "$D"/config.toml
+# config: relative paths resolve from this folder, so the index database lands in $D/index/, outside the drives
+cp config.toml "$D"/config.toml
 cat >> "$D"/config.toml <<'EOF'
 [approved_volumes]
 master = "11111111-1111-1111-1111-111111111111"
@@ -75,13 +85,13 @@ EOF
 export PHOTO_TOOLS_VOLUMES_DIR="$D"/vols
 
 # 1. dry run: lists what would be copied, writes nothing
-python3 -m phototools.ingest --config "$D"/config.toml --root master --no-exif "$D"/card
+phototools --config "$D"/config.toml ingest --root master --no-exif "$D"/card
 # 2. copy for real into the master
-python3 -m phototools.ingest --config "$D"/config.toml --root master --no-exif --apply "$D"/card
+phototools --config "$D"/config.toml ingest --root master --no-exif --apply "$D"/card
 # 3. union sync dry run: reports that drive t7 is missing both files
-python3 -m phototools.sync --config "$D"/config.toml --union
+phototools --config "$D"/config.toml sync --union
 # 4. add --apply to copy them
-python3 -m phototools.sync --config "$D"/config.toml --union --apply
+phototools --config "$D"/config.toml sync --union --apply
 ```
 
 `--no-exif` skips exiftool; without it ingest reads the capture date from EXIF and falls back to the file's modification time. The copied files land in `2026/2026-Q4 Dump/` (the current year and quarter) because the fake files have no EXIF date.
@@ -117,15 +127,19 @@ None of this replaces a backup that these tools do not touch.
 
 Search a folder with a text query such as “a snowy mountain at sunset.” Install
 the optional `torch`, `Pillow` and `transformers` packages and supply a local
-CLIP checkpoint directory containing weights, config, and tokenizer files.
+CLIP checkpoint directory containing weights, config, and tokenizer files
+(`hf download openai/clip-vit-base-patch32 --local-dir ~/models/clip-b32`, about 600 MB).
 
 ```sh
-python3 -m phototools.search --root /path/to/photos --model /path/to/clip-checkpoint --limit 10 "a snowy mountain at sunset"
+phototools search --root /path/to/photos --model /path/to/clip-checkpoint --limit 10 "a snowy mountain at sunset"
 ```
 
 Search loads the model from disk and prints ranked JSON lines with relative
-paths and cosine similarity scores. It scans photos for each query and does
-not write a photo index. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
+paths and cosine similarity scores. Image embeddings are cached by sha256 and
+checkpoint fingerprint in a local file (`~/.cache/photo-tools/embeddings.sqlite`,
+override with `--cache`; a path under the photo root is rejected), never on the photo drive. Files whose size, mtime and
+inode match the drive's `_index/state.csv` are not re-read, so the first query
+embeds the library and later queries only embed new photos. See [REFERENCE.md](docs/REFERENCE.md#offline-semantic-search)
 for model and format details.
 
 ## Verification and recovery
@@ -167,12 +181,12 @@ See the [fixture format and adapter contract](fixtures/preservation/README.md).
 ## Status and known issues
 
 The default settings come from my three-drive library. The test suite uses temporary archives.
-- Tested only on macOS. The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
+- Tested on macOS. Core sync, ingest and verify also run on Linux in the CI recovery job; orientation review (`sips`) and `/Volumes` discovery are macOS-only (set `PHOTO_TOOLS_VOLUMES_DIR` elsewhere). The sync code handles exFAT quirks (2-second mtimes, no exec bit), and the volume discovery looks under `/Volumes`.
 - The place table `places.csv`, the group folder suffix `그룹`, the `KakaoTalk` filename handling and the orientation review page are Korean-oriented. The thresholds in `config.toml` are tuned to my photo habits.
 - Use `python3 -m phototools orient-review` and `python3 -m phototools orient-apply` for orientation edits.
 - Set `[mtime_tolerance]` per volume if indexing a filesystem such as exFAT that needs a two-second tolerance.
 - Tests may emit unclosed SQLite connection warnings. The orientation export regression runs when Node.js is on PATH.
-- No lint or type checking is configured.
+- CI runs `ruff check` (default rules); there is no type checking.
 
 ## License
 

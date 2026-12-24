@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sqlite3
 import subprocess
-from . import config, db, exif, geo, group, hashing, ingest, regroup, rules, search, sync, verify
+from . import __version__, config, db, exif, geo, group, hashing, ingest, regroup, rules, search, sync, verify
 from .metadata import atomic_output
 
 
@@ -35,7 +35,8 @@ def report(connection, out, roots=()):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Manage and verify photo archives")
-    parser.add_argument("--config", default="config.toml")
+    parser.add_argument("--config", default="config.toml", help="config.toml path (relative paths inside it resolve from its folder)")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     for module in (sync, ingest, regroup, verify, search):
         name = module.__name__.rsplit(".", 1)[-1]
@@ -43,8 +44,14 @@ def main(argv=None):
         command = commands.add_parser(name, help=description, description=description)
         module.arguments(command)
         command.set_defaults(run=module.run, command_parser=command)
-    for name in ("index", "dump", "tag", "group", "hash", "report"):
-        command = commands.add_parser(name)
+    prove = commands.add_parser("prove", help="Merkle inclusion proof for one file (or --check a saved proof)")
+    verify.prove_arguments(prove)
+    prove.set_defaults(run=verify.prove_run, command_parser=prove)
+    helps = {"index": "load EXIF JSONL into photos.db", "dump": "read EXIF with exiftool into _index/exif.jsonl",
+             "tag": "propose place/date tags from folders, GPS and neighbours", "group": "print event-group proposals (JSON lines) for photos outside dated folders",
+             "hash": "fill missing SHA-256 values in photos.db", "report": "HTML list of folders tagged needs-review"}
+    for name, text in helps.items():
+        command = commands.add_parser(name, help=text, description=text)
         command.add_argument("--root", default="master", help="Configured root name")
         if name in ("index", "dump"):
             command.add_argument("--jsonl", help="EXIF JSONL path (dump defaults to root/_index/exif.jsonl)")
@@ -153,6 +160,6 @@ def main(argv=None):
                 print(report(connection, args.out or cfg["paths"]["index_db"].parent / "review.html", roots))
         finally:
             connection.close()
-    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
         parser.exit(1, f"phototools: {error}\n")
     return 0

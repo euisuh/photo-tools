@@ -2,7 +2,7 @@
 CLIP image features of the 4 rotations of each photo + a linear 'upright' scorer trained on self-rotated upright photos.
 Run: KMP_DUPLICATE_LIB_OK=TRUE nice python3 -m phototools.orient {train,scan,report} ...
 View k = image rotated CCW by 90*k. Proposal k* = CCW turns that make it upright (EXIF value: 1->8, 2->3, 3->6)."""
-import argparse, csv, json, os, random, sqlite3, sys, time, unicodedata, base64, io, html
+import argparse, csv, json, os, random, sqlite3, time, unicodedata, base64, io, html
 from concurrent.futures import ThreadPoolExecutor
 ROOT = "/Volumes/MASTER/98_photo"; DB = os.path.expanduser("~/Documents/photo-tools/index/photos.db")
 JSONL = os.path.expanduser("~/Documents/photo-tools/index/exif_master.jsonl"); OUT = os.path.expanduser("~/Documents/photo-tools/orient")

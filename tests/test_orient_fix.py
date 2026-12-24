@@ -89,7 +89,7 @@ class OrientFix(unittest.TestCase):
     def test_parse_decisions(self):
         s = "a" * 64
         p = self.decisions(f'"{REL}",{s},accept,cw90', f"b.jpg,{s},flip,cw90", f"c.jpg,{s},keep,cw90",
-                           f"d.jpg,{s},flip,180", f"e.jpg,{s},maybe,cw90", f"f.jpg,short,accept,cw90")
+                           f"d.jpg,{s},flip,180", f"e.jpg,{s},maybe,cw90", "f.jpg,short,accept,cw90")
         rows, errors = orient_fix.read_decisions(p)
         self.assertEqual([(r["path"], r["rotation"]) for r in rows], [(REL, "cw90"), ("b.jpg", "ccw90")])
         self.assertEqual(len(errors), 3)
@@ -143,7 +143,7 @@ class OrientFix(unittest.TestCase):
         # undone content is not re-applied, a second undo does nothing
         bad, text = self.run_apply(self.decisions(f"{REL},{self.old},accept,cw90"))
         self.assertIn("undone", text)
-        with contextlib.redirect_stdout(io.StringIO()) as o:
+        with contextlib.redirect_stdout(io.StringIO()):
             orient_fix.undo(self.cfg, True)
         self.assertEqual(sha(self.f), self.old)
 

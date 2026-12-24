@@ -56,6 +56,17 @@ def target_path(root, rel, cache=None):
     return current
 
 
+def cached_sha(row, st):
+    """sha256 stored in a state/cache row, only if size, mtime_ns, inode and ctime_ns all still match `st`."""
+    try:
+        if row and len(row["sha256"]) == 64 and all(
+                row.get(f) and int(row[f]) == getattr(st, "st_" + f) for f in ("size", "mtime_ns", "ino", "ctime_ns")):
+            return row["sha256"]
+    except (TypeError, ValueError):  # truncated line after a crash
+        pass
+    return None
+
+
 def digest(path, tick=None):
     value = hashlib.sha256()
     with path.open("rb") as stream:
